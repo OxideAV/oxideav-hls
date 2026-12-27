@@ -6,10 +6,14 @@
 //! `remove_dot_segments`, recomposed per §5.3.
 //!
 //! One extension beyond the RFC: the base may be a plain file path
-//! (`dir/master.m3u8`, `/srv/hls/master.m3u8`, `C:/hls/master.m3u8`)
-//! instead of an absolute URI, because that is how a local playlist is
-//! usually named. The result is then a path too, and a relative base
-//! stays relative. The tests hold all 42 examples of §5.4.
+//! (`dir/master.m3u8`, `/srv/hls/master.m3u8`, `C:\hls\master.m3u8`,
+//! `\\server\share\master.m3u8`) instead of an absolute URI, because
+//! that is how a local playlist is usually named. The result is then a
+//! path too, in the notation of the base, and a relative base stays
+//! relative. What a path looks like depends on the system it is for
+//! ([`PathStyle`]): [`resolve`] reads the base as the host does,
+//! [`resolve_for`] as it is told. The tests hold all 42 examples of
+//! §5.4.
 
 use std::fmt;
 
@@ -156,11 +160,134 @@ fn check(s: &str) -> Result<(), UriError> {
     Ok(())
 }
 
+/// How file paths are written on a system: what separates the names,
+/// and what a path may start with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum PathStyle {
+    /// `/` separates; `\` is a character like any other.
+    Posix,
+    /// `\` and `/` both separate, and a path may start with a drive
+    /// (`C:`), a server and share (`\\server\share`) or a verbatim or
+    /// device prefix (`\\?\`, `\\.\`).
+    Windows,
+}
+
+impl PathStyle {
+    /// The style of the system this was compiled for.
+    pub const HOST: PathStyle = if cfg!(windows) {
+        PathStyle::Windows
+    } else {
+        PathStyle::Posix
+    };
+}
+
+/// The length of what a Windows path starts with before its first
+/// directory: `C:`, `//server/share`, `//?/C:`, `//?/UNC/server/share`,
+/// `//./name`. `path` has `/` for every separator.
+fn windows_prefix_len(path: &str) -> usize {
+    let drive = |s: &str| {
+        let b = s.as_bytes();
+        b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':'
+    };
+    // The end, in `s`, of its first `n` names.
+    let names = |s: &str, n: usize| s.match_indices('/').nth(n - 1).map_or(s.len(), |(i, _)| i);
+    if let Some(rest) = path
+        .strip_prefix("//?/")
+        .or_else(|| path.strip_prefix("//./"))
+    {
+        let unc = rest
+            .get(..4)
+            .is_some_and(|s| s.eq_ignore_ascii_case("UNC/"));
+        4 + if unc {
+            4 + names(&rest[4..], 2)
+        } else if drive(rest) {
+            2
+        } else {
+            names(rest, 1)
+        }
+    } else if let Some(rest) = path.strip_prefix("//") {
+        2 + names(rest, 2)
+    } else if drive(path) {
+        2
+    } else {
+        0
+    }
+}
+
+/// Resolve the scheme-less reference `r` against a base that is a file
+/// path. Nothing in a path is a query or a fragment, and any character
+/// may be part of a name.
+fn resolve_in_path(base: &str, r: &Parts<'_>, style: PathStyle) -> String {
+    let mut out = String::with_capacity(base.len() + r.path.len() + 1);
+    if r.authority.is_some() {
+        // A network-path reference names its own place.
+        recompose(
+            &mut out,
+            None,
+            r.authority,
+            &remove_dot_segments(r.path),
+            r.query,
+            r.fragment,
+            false,
+            "",
+        );
+        return out;
+    }
+    let windows = style == PathStyle::Windows;
+    // On Windows the two separators mean the same; the result is
+    // written with the one the base uses.
+    let backslashes = windows && base.contains('\\');
+    let slashed;
+    let base = if backslashes {
+        slashed = base.replace('\\', "/");
+        slashed.as_str()
+    } else {
+        base
+    };
+    let (prefix, base_path) = base.split_at(if windows { windows_prefix_len(base) } else { 0 });
+    let path = if r.path.is_empty() {
+        base_path.to_owned()
+    } else if r.path.starts_with('/') {
+        remove_dot_segments(r.path)
+    } else {
+        let merged = match base_path.rfind('/') {
+            Some(i) => format!("{}{}", &base_path[..=i], r.path),
+            // Straight after a server and share, or a verbatim prefix,
+            // is the root; after a drive letter alone (`C:a.m3u8`) is
+            // that drive's current directory.
+            None if prefix.len() > 2 => format!("/{}", r.path),
+            None => r.path.to_owned(),
+        };
+        if merged.starts_with('/') {
+            remove_dot_segments(&merged)
+        } else {
+            // A relative base keeps the `..` it cannot cancel.
+            normalize_relative(&merged)
+        }
+    };
+    out.push_str(prefix);
+    out.push_str(&path);
+    if backslashes {
+        out = out.replace('/', "\\");
+    }
+    if let Some(q) = r.query {
+        out.push('?');
+        out.push_str(q);
+    }
+    if let Some(f) = r.fragment {
+        out.push('#');
+        out.push_str(f);
+    }
+    out
+}
+
 /// Resolve `reference` against `base` (RFC 3986 §5.2.2).
 ///
-/// `base` is the URI the playlist was loaded from, or a file path. A
-/// reference that has a scheme is returned as it is (with its dot
-/// segments removed).
+/// `base` is the URI the playlist was loaded from, or a file path of
+/// the host ([`resolve_for`] with [`PathStyle::HOST`]). A reference
+/// that has a scheme is returned as it is (with its dot segments
+/// removed).
 ///
 /// ```
 /// use oxideav_hls::uri::resolve;
@@ -173,6 +300,26 @@ fn check(s: &str) -> Result<(), UriError> {
 /// assert_eq!(resolve("media/a.m3u8", "seg1.ts").unwrap(), "media/seg1.ts");
 /// ```
 pub fn resolve(base: &str, reference: &str) -> Result<String, UriError> {
+    resolve_for(PathStyle::HOST, base, reference)
+}
+
+/// [`resolve`], with a base that is a file path read as a path of
+/// `style` whatever the host is. A base that has a scheme is a URI and
+/// resolves the same under every style; one letter before a colon is a
+/// drive, not a scheme.
+///
+/// ```
+/// use oxideav_hls::uri::{PathStyle, resolve_for};
+///
+/// let windows = |base, r| resolve_for(PathStyle::Windows, base, r).unwrap();
+/// assert_eq!(windows(r"C:\hls\master.m3u8", "v1/seg0.ts"), r"C:\hls\v1\seg0.ts");
+/// assert_eq!(windows(r"\\nas\media\hls\stream", "../key.bin"), r"\\nas\media\key.bin");
+/// assert_eq!(windows("C:/hls/master.m3u8", "seg0.ts"), "C:/hls/seg0.ts");
+/// // Elsewhere a backslash is part of a name.
+/// let posix = |base, r| resolve_for(PathStyle::Posix, base, r).unwrap();
+/// assert_eq!(posix(r"/srv/a\b/master.m3u8", "seg0.ts"), r"/srv/a\b/seg0.ts");
+/// ```
+pub fn resolve_for(style: PathStyle, base: &str, reference: &str) -> Result<String, UriError> {
     check(reference)?;
     let r = split(reference, false);
     if r.scheme.is_some() {
@@ -194,18 +341,11 @@ pub fn resolve(base: &str, reference: &str) -> Result<String, UriError> {
     if base.is_empty() {
         return Err(UriError::NoBase);
     }
+    if scheme_of(base, true).is_none() {
+        return Ok(resolve_in_path(base, &r, style));
+    }
     check(base)?;
-    // The base may be a file path, drive letter and all.
-    let b = split(base, true);
-    // A base that is a bare relative file path keeps `..` it cannot cancel.
-    let plain_relative = b.scheme.is_none() && b.authority.is_none() && !b.path.starts_with('/');
-    let clean = |p: &str| {
-        if plain_relative && !p.starts_with('/') {
-            normalize_relative(p)
-        } else {
-            remove_dot_segments(p)
-        }
-    };
+    let b = split(base, false);
 
     let (authority, path, query);
     if r.authority.is_some() {
@@ -221,7 +361,7 @@ pub fn resolve(base: &str, reference: &str) -> Result<String, UriError> {
             path = if r.path.starts_with('/') {
                 remove_dot_segments(r.path)
             } else {
-                clean(&merge(&b, r.path))
+                remove_dot_segments(&merge(&b, r.path))
             };
             query = r.query;
         }
@@ -348,23 +488,199 @@ mod tests {
         assert_eq!(resolve("http://h", "a.ts").unwrap(), "http://h/a.ts");
     }
 
+    /// The same under both styles: nothing here is written the
+    /// Windows way.
     #[test]
     fn file_paths_as_base() {
+        for style in [PathStyle::Posix, PathStyle::Windows] {
+            for (base, r, want) in [
+                ("/srv/hls/m.m3u8", "a/0.ts", "/srv/hls/a/0.ts"),
+                ("/srv/hls/m.m3u8", "../k", "/srv/k"),
+                ("/srv/hls/m.m3u8", "../../../k", "/k"),
+                ("/srv/hls/m.m3u8", "", "/srv/hls/m.m3u8"),
+                ("/srv/hls/m.m3u8", "0.ts?t=1#f", "/srv/hls/0.ts?t=1#f"),
+                ("m.m3u8", "0.ts", "0.ts"),
+                // A playlist whose name has no extension.
+                ("/tmp/probe-1736/stream", "s0.ts", "/tmp/probe-1736/s0.ts"),
+                ("stream", "s0.ts", "s0.ts"),
+                ("d/m.m3u8", "../0.ts", "0.ts"),
+                ("d/m.m3u8", "../../0.ts", "../0.ts"),
+                ("../d/m.m3u8", "0.ts", "../d/0.ts"),
+                ("./d/m.m3u8", "0.ts", "d/0.ts"),
+                ("d/m.m3u8", "/abs/0.ts", "/abs/0.ts"),
+                ("d/m.m3u8", "//cdn/a/../0.ts", "//cdn/0.ts"),
+                // Names a URI could not hold as they are.
+                ("/My Media/a #1/m.m3u8", "0.ts", "/My Media/a #1/0.ts"),
+                ("/srv/what?/m.m3u8", "0.ts", "/srv/what?/0.ts"),
+                ("d/x:y/m.m3u8", "0.ts", "d/x:y/0.ts"),
+            ] {
+                assert_eq!(
+                    resolve_for(style, base, r).unwrap(),
+                    want,
+                    "{style:?}: {r:?} in {base:?}"
+                );
+            }
+        }
+        // The host's own style is what `resolve` uses.
+        assert_eq!(resolve("/srv/hls/m.m3u8", "0.ts").unwrap(), "/srv/hls/0.ts");
         assert_eq!(
-            resolve("/srv/hls/m.m3u8", "a/0.ts").unwrap(),
-            "/srv/hls/a/0.ts"
+            resolve("/srv/hls/m.m3u8", "0.ts"),
+            resolve_for(PathStyle::HOST, "/srv/hls/m.m3u8", "0.ts")
         );
-        assert_eq!(resolve("/srv/hls/m.m3u8", "../k").unwrap(), "/srv/k");
-        assert_eq!(resolve("m.m3u8", "0.ts").unwrap(), "0.ts");
-        assert_eq!(resolve("d/m.m3u8", "../0.ts").unwrap(), "0.ts");
-        assert_eq!(resolve("d/m.m3u8", "../../0.ts").unwrap(), "../0.ts");
-        assert_eq!(resolve("../d/m.m3u8", "0.ts").unwrap(), "../d/0.ts");
-        assert_eq!(resolve("d/m.m3u8", "/abs/0.ts").unwrap(), "/abs/0.ts");
+    }
+
+    /// A `file:` URI is a URI under every style.
+    #[test]
+    fn file_uris_as_base() {
+        for style in [PathStyle::Posix, PathStyle::Windows] {
+            for (base, r, want) in [
+                ("file:///srv/hls/m.m3u8", "0.ts", "file:///srv/hls/0.ts"),
+                ("file:///C:/dir/a.m3u8", "s0.ts", "file:///C:/dir/s0.ts"),
+                ("file:///C:/dir/a.m3u8", "../k.bin", "file:///C:/k.bin"),
+                ("file:///C:/dir/stream", "v/s0.ts", "file:///C:/dir/v/s0.ts"),
+                ("file://nas/media/a.m3u8", "s0.ts", "file://nas/media/s0.ts"),
+                (
+                    "FILE:///C:/My%20Media/a.m3u8",
+                    "s0.ts",
+                    "FILE:///C:/My%20Media/s0.ts",
+                ),
+            ] {
+                assert_eq!(
+                    resolve_for(style, base, r).unwrap(),
+                    want,
+                    "{style:?}: {r:?} in {base:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn windows_paths_as_base() {
+        for (base, r, want) in [
+            // Drive and backslashes: the result is written the same way.
+            (r"C:\dir\a.m3u8", "s0.ts", r"C:\dir\s0.ts"),
+            (r"C:\dir\a.m3u8", "v1/s0.ts", r"C:\dir\v1\s0.ts"),
+            (r"C:\dir\a.m3u8", "../k.bin", r"C:\k.bin"),
+            (r"C:\dir\a.m3u8", "../../../k.bin", r"C:\k.bin"),
+            (r"C:\dir\a.m3u8", "/abs/s0.ts", r"C:\abs\s0.ts"),
+            (r"C:\dir\a.m3u8", "", r"C:\dir\a.m3u8"),
+            (r"C:\dir\a.m3u8", "s0.ts?t=1", r"C:\dir\s0.ts?t=1"),
+            (r"C:\a.m3u8", "s0.ts", r"C:\s0.ts"),
+            // A short name, a name with no extension, a name with a space.
+            (
+                r"C:\Users\RUNNER~1\AppData\Local\Temp\oxideav-hls-probe-1736\stream",
+                "s0.ts",
+                r"C:\Users\RUNNER~1\AppData\Local\Temp\oxideav-hls-probe-1736\s0.ts",
+            ),
+            (
+                r"C:\Program Files\hls\stream",
+                "s0.ts",
+                r"C:\Program Files\hls\s0.ts",
+            ),
+            // Forward slashes stay forward slashes.
+            ("C:/dir/a.m3u8", "s0.ts", "C:/dir/s0.ts"),
+            ("C:/dir/a.m3u8", "/abs/s0.ts", "C:/abs/s0.ts"),
+            ("C:/dir/a.m3u8", "../../k.bin", "C:/k.bin"),
+            // Mixed, as joining a relative name with `/` to a path gives.
+            (
+                r"D:\a\repo\tests/fixtures/ts/media.m3u8",
+                "s0.ts",
+                r"D:\a\repo\tests\fixtures\ts\s0.ts",
+            ),
+            // Relative to the drive's current directory.
+            ("C:a.m3u8", "s0.ts", "C:s0.ts"),
+            (r"C:d\a.m3u8", "../../s0.ts", r"C:..\s0.ts"),
+            // Server and share.
+            (r"\\server\share\a.m3u8", "s0.ts", r"\\server\share\s0.ts"),
+            (
+                r"\\server\share\dir\a.m3u8",
+                "../../../k",
+                r"\\server\share\k",
+            ),
+            (r"\\server\share\dir\a.m3u8", "/k", r"\\server\share\k"),
+            (r"\\server\share", "s0.ts", r"\\server\share\s0.ts"),
+            (
+                "//server/share/dir/a.m3u8",
+                "s0.ts",
+                "//server/share/dir/s0.ts",
+            ),
+            // Verbatim and device paths keep what they start with.
+            (r"\\?\C:\dir\a.m3u8", "s0.ts", r"\\?\C:\dir\s0.ts"),
+            (r"\\?\C:\dir\a.m3u8", "../../../s0.ts", r"\\?\C:\s0.ts"),
+            (
+                r"\\?\UNC\server\share\d\a.m3u8",
+                "../s0.ts",
+                r"\\?\UNC\server\share\s0.ts",
+            ),
+            (
+                r"\\?\Volume{1b3a}\d\a.m3u8",
+                "/s0.ts",
+                r"\\?\Volume{1b3a}\s0.ts",
+            ),
+            (r"\\.\pipe\a", "b", r"\\.\pipe\b"),
+            // Relative.
+            (r"dir\a.m3u8", "s0.ts", r"dir\s0.ts"),
+            (r"dir\sub\a.m3u8", "../s0.ts", r"dir\s0.ts"),
+            (r"..\dir\a.m3u8", "../../s0.ts", r"..\..\s0.ts"),
+            (r".\a.m3u8", "s0.ts", "s0.ts"),
+            (r"\dir\a.m3u8", "s0.ts", r"\dir\s0.ts"),
+            ("stream", "s0.ts", "s0.ts"),
+        ] {
+            assert_eq!(
+                resolve_for(PathStyle::Windows, base, r).unwrap(),
+                want,
+                "{r:?} in {base:?}"
+            );
+        }
+        // A reference that is a URI of its own needs none of it.
         assert_eq!(
-            resolve("file:///srv/hls/m.m3u8", "0.ts").unwrap(),
-            "file:///srv/hls/0.ts"
+            resolve_for(PathStyle::Windows, r"C:\dir\a.m3u8", "https://h/a/../s0.ts").unwrap(),
+            "https://h/s0.ts"
         );
-        assert_eq!(resolve("C:/media/m.m3u8", "0.ts").unwrap(), "C:/media/0.ts");
+    }
+
+    /// Where `\` is not a separator a Windows-looking name is one
+    /// name, in the directory the playlist is in.
+    #[test]
+    fn backslashes_are_names_on_posix() {
+        for (base, r, want) in [
+            (r"C:\dir\a.m3u8", "s0.ts", "s0.ts"),
+            (r"/srv/C:\dir\a.m3u8", "s0.ts", "/srv/s0.ts"),
+            (r"/srv/a\b/m.m3u8", "s0.ts", r"/srv/a\b/s0.ts"),
+            ("C:/media/m.m3u8", "0.ts", "C:/media/0.ts"),
+            ("C:/media/m.m3u8", "/abs/0.ts", "/abs/0.ts"),
+            ("//server/share/a.m3u8", "s0.ts", "//server/share/s0.ts"),
+        ] {
+            assert_eq!(
+                resolve_for(PathStyle::Posix, base, r).unwrap(),
+                want,
+                "{r:?} in {base:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn windows_prefixes() {
+        for (path, prefix) in [
+            ("C:/a/b", "C:"),
+            ("c:", "c:"),
+            ("C:a", "C:"),
+            ("//server/share/a", "//server/share"),
+            ("//server/share", "//server/share"),
+            ("//server", "//server"),
+            ("//?/C:/a", "//?/C:"),
+            ("//?/UNC/server/share/a", "//?/UNC/server/share"),
+            ("//?/unc/server/share", "//?/unc/server/share"),
+            ("//?/Volume{1}/a", "//?/Volume{1}"),
+            ("//./pipe/a", "//./pipe"),
+            ("/a/b", ""),
+            ("a/b", ""),
+            ("ab:/c", ""),
+            ("", ""),
+            ("é:/a", ""),
+        ] {
+            assert_eq!(&path[..windows_prefix_len(path)], prefix, "{path:?}");
+        }
     }
 
     #[test]
@@ -395,6 +711,9 @@ mod tests {
     fn scheme_detection() {
         assert_eq!(scheme("HTTPS://x/y").as_deref(), Some("https"));
         assert_eq!(scheme("c:/x"), None);
+        assert_eq!(scheme(r"C:\Users\me\a.m3u8"), None);
+        assert!(!is_absolute(r"C:\dir\a.m3u8") && !is_absolute(r"\\server\share\a"));
+        assert_eq!(scheme("file:///C:/dir/a.m3u8").as_deref(), Some("file"));
         assert_eq!(scheme("dir/x:y"), None);
         assert!(is_absolute("mem://a"));
         assert!(!is_absolute("a/b.m3u8"));

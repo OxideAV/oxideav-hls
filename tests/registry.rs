@@ -254,3 +254,51 @@ fn in_memory_sources_of_oxideav_source() {
     .unwrap();
     assert_eq!(drain(&mut hls), want);
 }
+
+/// A playlist on disk, named the way the host names files — with the
+/// separators `Path` joins with, absolute or relative to the current
+/// directory, under a name with no extension, in a directory with a
+/// space in its name: its segments are the files beside it.
+#[cfg(feature = "source")]
+#[test]
+fn a_playlist_named_by_a_path_of_the_host() {
+    use std::path::{Path, PathBuf};
+
+    let want = drain(&mut open(&Store::with_fixtures(), "ts/media.m3u8"));
+    let read = |path: &Path| {
+        let name = path.to_str().unwrap();
+        let mut demuxer = HlsDemuxer::open(name, oxideav_hls::BundledFetch, HlsOptions::new())
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert_eq!(drain(&mut demuxer), want, "{name}");
+    };
+
+    // The fixture where it is: absolute, then relative to the crate
+    // (the directory `cargo test` runs in).
+    let relative: PathBuf = ["tests", "fixtures", "ts", "media.m3u8"].iter().collect();
+    read(&Path::new(env!("CARGO_MANIFEST_DIR")).join(&relative));
+    read(&relative);
+
+    // A copy under the system's temporary directory.
+    let dir = std::env::temp_dir()
+        .join(format!("oxideav-hls test {}", std::process::id()))
+        .join("ts");
+    std::fs::create_dir_all(&dir).unwrap();
+    for name in ["s0.ts", "s1.ts", "s2.ts", "s3.ts"] {
+        std::fs::write(dir.join(name), fixture(&format!("ts/{name}"))).unwrap();
+    }
+    std::fs::write(dir.join("stream"), fixture("ts/media.m3u8")).unwrap();
+    read(&dir.join("stream"));
+    // A playlist one directory up that names its segments through it.
+    let up = text("ts/media.m3u8").replace("\r\n", "\n");
+    let up: String = up
+        .lines()
+        .map(|line| match line.starts_with('#') || line.is_empty() {
+            true => format!("{line}\n"),
+            false => format!("ts/../ts/{line}\n"),
+        })
+        .collect();
+    let above = dir.parent().unwrap().join("above.m3u8");
+    std::fs::write(&above, up).unwrap();
+    read(&above);
+    std::fs::remove_dir_all(dir.parent().unwrap()).unwrap();
+}

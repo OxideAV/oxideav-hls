@@ -1,0 +1,4 @@
+# The fixtures are read byte for byte (playlists are compared and
+# rewritten as text, segments are hashed): no line-ending conversion
+# on any checkout.
+tests/fixtures/** -text

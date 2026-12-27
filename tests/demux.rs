@@ -544,3 +544,35 @@ fn transport_stream_timestamps_are_carried_across_their_wrap() {
     assert_eq!(fresh.seek_to(0, pts[0]).unwrap(), pts[0]);
     assert_eq!(of_stream(&drain(&mut fresh), 0), video);
 }
+
+/// "Lines in a Playlist file are terminated by either a single line
+/// feed character or a carriage return character followed by a line
+/// feed character" (RFC 8216 §4.1): a playlist that went through a
+/// checkout or an editor that writes CR LF is the same presentation.
+#[test]
+fn cr_lf_line_ends_give_the_same_presentation() {
+    let store = Store::with_fixtures();
+    for path in ["ts/media.m3u8", "fmp4/master.m3u8", "aes/media.m3u8"] {
+        let want = drain(&mut open(&store, path));
+        assert!(!want.is_empty(), "{path}");
+        // Every playlist of the directory, since a master names others.
+        let dir = path.split_once('/').unwrap().0;
+        let uris: Vec<String> = store
+            .log()
+            .into_iter()
+            .map(|(uri, _)| uri)
+            .filter(|uri| uri.ends_with(".m3u8"))
+            .collect();
+        assert!(!uris.is_empty(), "{dir}");
+        for uri in &uris {
+            let lf = String::from_utf8(store.get(uri))
+                .unwrap()
+                .replace("\r\n", "\n");
+            assert!(lf.contains("#EXTM3U\n"), "{uri}");
+            store.put(uri, lf.replace('\n', "\r\n"));
+        }
+        assert!(store.get(&uris[0]).starts_with(b"#EXTM3U\r\n"));
+        assert_eq!(drain(&mut open(&store, path)), want, "{path}");
+        store.clear_log();
+    }
+}

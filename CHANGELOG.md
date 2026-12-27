@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- A playlist named by a Windows path (`C:\dir\a.m3u8`,
+  `\\server\share\a.m3u8`, `dir\a.m3u8`, a verbatim `\\?\` path) has
+  its relative URIs resolved in its own directory. Only `/` was taken
+  as a separator, so with backslashes alone every segment was looked
+  for in the current directory.
+- A playlist named by a file path may have a space, a `?` or a `#` in
+  the path; these were refused or cut as if the path were a URI.
+
+### Added
+
+- `uri::PathStyle` and `uri::resolve_for`: resolution against a base
+  that is a file path, read as a path of the given system whatever the
+  host is. `uri::resolve` reads it as the host does.
+
 ## [0.0.2](https://github.com/OxideAV/oxideav-hls/compare/v0.0.1...v0.0.2) - 2026-12-27
 
 ### Other
