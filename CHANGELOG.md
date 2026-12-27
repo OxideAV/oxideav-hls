@@ -50,3 +50,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `with_playlist_uri` tells it where the playlist came from and
   `set_default_fetch` what to fetch with; with the `source` feature it
   falls back to the drivers bundled in `oxideav-source`.
+  `set_default_options` sets the options of demuxers opened this way.
+- Choosing, applied by the demuxer: `HlsOptions::decodable` /
+  `with_decoders_of` (variants no decoder takes are never fetched),
+  `HlsOptions::languages` (the audio rendition), `HlsOptions::selector`
+  (the variant; audio-only variants are a last resort). A change of
+  variant — `HlsDemuxer::set_variant`, or the measured throughput with
+  `HlsOptions::adaptive` — happens at a segment boundary; the streams
+  keep their indices and time bases and `stream_params_generation`
+  says when their parameters were replaced.
+- Benchmarks: `playlist` (parser and writer) and `demux` (the demuxer
+  against `oxideav-mp4` and `oxideav-mpegts` on the same bytes).

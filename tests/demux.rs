@@ -486,3 +486,53 @@ fn threaded_and_prefetched_reads_give_the_same_packets() {
     assert!(!hls.prefetch());
     assert_eq!(drain(&mut hls), mp4_packets(concat(&LOW)));
 }
+
+/// MPEG-2 timestamps wrap every 2^33 ticks (26.5 h). Each segment is
+/// read on its own, so the demuxer has to carry the count of wraps
+/// from one to the next.
+#[test]
+fn transport_stream_timestamps_are_carried_across_their_wrap() {
+    // Move the clock so that it wraps between the second and the
+    // third segment.
+    let delta = (1u64 << 33) - 300_000;
+    let store = Store::with_fixtures();
+    let mut shifted = Vec::new();
+    for name in TS {
+        let bytes = shift_ts_clock(&fixture(name), delta);
+        shifted.extend_from_slice(&bytes);
+        store.put(
+            &format!("{BASE}wrap/{}", name.trim_start_matches("ts/")),
+            bytes,
+        );
+    }
+    store.put(&format!("{BASE}wrap/media.m3u8"), fixture("ts/media.m3u8"));
+    // The reference reads the segments as one stream and unwraps as it goes.
+    let want = ts_packets(shifted);
+    let video = of_stream(&want, 0);
+    let pts: Vec<i64> = video.iter().map(|p| p.pts.unwrap()).collect();
+    assert!(
+        pts[0] < 1 << 33 && pts[19] > 1 << 33,
+        "the fixture does wrap: {pts:?}"
+    );
+    assert!(pts.windows(2).all(|w| w[1] - w[0] == 18_000), "{pts:?}");
+    // Read alone, the later segments start over from small values.
+    let alone = ts_packets(store.get(&format!("{BASE}wrap/s3.ts")));
+    assert!(alone[0].pts.unwrap() < 1 << 20);
+
+    let mut hls = open(&store, "wrap/media.m3u8");
+    let got = drain(&mut hls);
+    assert_eq!(of_stream(&got, 0), video);
+    assert_eq!(of_stream(&got, 1), of_stream(&want, 1));
+
+    // A seek past the wrap lands on the same extended time line, on a
+    // demuxer that read across it and on one that did not.
+    let target = pts[0] + 3 * 90_000 + 1_000;
+    assert_eq!(hls.seek_to(0, target).unwrap(), pts[15]);
+    assert_eq!(of_stream(&drain(&mut hls), 0), video[15..]);
+    let mut fresh = open(&store, "wrap/media.m3u8");
+    assert_eq!(fresh.seek_to(0, target).unwrap(), pts[15]);
+    assert_eq!(of_stream(&drain(&mut fresh), 0), video[15..]);
+    // And back before it.
+    assert_eq!(fresh.seek_to(0, pts[0]).unwrap(), pts[0]);
+    assert_eq!(of_stream(&drain(&mut fresh), 0), video);
+}

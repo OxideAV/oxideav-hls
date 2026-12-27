@@ -247,3 +247,69 @@ pub fn open_with(store: &Store, path: &str, options: oxideav_hls::HlsOptions) ->
 pub fn seconds(demuxer: &HlsDemuxer, stream: u32, ts: i64) -> f64 {
     demuxer.streams()[stream as usize].time_base.seconds_of(ts)
 }
+
+const WRAP: u64 = 1 << 33;
+
+fn read_pes_time(b: &[u8]) -> u64 {
+    (u64::from(b[0] >> 1) & 7) << 30
+        | u64::from(b[1]) << 22
+        | u64::from(b[2] >> 1) << 15
+        | u64::from(b[3]) << 7
+        | u64::from(b[4] >> 1)
+}
+
+fn write_pes_time(b: &mut [u8], t: u64) {
+    b[0] = (b[0] & 0xF1) | ((t >> 29) as u8 & 0x0E);
+    b[1] = (t >> 22) as u8;
+    b[2] = ((t >> 14) as u8 & 0xFE) | 1;
+    b[3] = (t >> 7) as u8;
+    b[4] = ((t << 1) as u8) | 1;
+}
+
+/// A transport stream with every PTS, DTS and PCR moved forward by
+/// `delta` 90 kHz ticks, modulo the 33 bits they are carried in
+/// (ISO/IEC 13818-1 §2.4.3.5 and §2.4.3.7).
+pub fn shift_ts_clock(ts: &[u8], delta: u64) -> Vec<u8> {
+    let mut out = ts.to_vec();
+    for packet in out.as_chunks_mut::<188>().0 {
+        assert_eq!(packet[0], 0x47);
+        let start = packet[1] & 0x40 != 0;
+        let control = packet[3] >> 4 & 3;
+        let mut payload = 4;
+        if control & 2 != 0 {
+            let len = usize::from(packet[4]);
+            if len > 0 && packet[5] & 0x10 != 0 {
+                let b = &mut packet[6..12];
+                let base = u64::from(b[0]) << 25
+                    | u64::from(b[1]) << 17
+                    | u64::from(b[2]) << 9
+                    | u64::from(b[3]) << 1
+                    | u64::from(b[4] >> 7);
+                let base = (base + delta) % WRAP;
+                b[0] = (base >> 25) as u8;
+                b[1] = (base >> 17) as u8;
+                b[2] = (base >> 9) as u8;
+                b[3] = (base >> 1) as u8;
+                b[4] = (b[4] & 0x7F) | ((base as u8 & 1) << 7);
+            }
+            payload += 1 + len;
+        }
+        if !start || control & 1 == 0 || payload + 19 > 188 {
+            continue;
+        }
+        let p = &mut packet[payload..];
+        if p[..3] != [0, 0, 1] {
+            continue; // a PSI section
+        }
+        let flags = p[7];
+        if flags & 0x80 != 0 {
+            let t = (read_pes_time(&p[9..14]) + delta) % WRAP;
+            write_pes_time(&mut p[9..14], t);
+        }
+        if flags & 0x40 != 0 {
+            let t = (read_pes_time(&p[14..19]) + delta) % WRAP;
+            write_pes_time(&mut p[14..19], t);
+        }
+    }
+    out
+}

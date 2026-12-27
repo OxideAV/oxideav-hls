@@ -208,6 +208,24 @@ pub(crate) fn default_fetch() -> Option<Box<dyn Fetch>> {
     }
 }
 
+static DEFAULT_OPTIONS: RwLock<Option<crate::demux::HlsOptions>> = RwLock::new(None);
+
+/// Set the options the registry-opened demuxer is created with, for
+/// the whole process: the codecs that can be decoded, the preferred
+/// languages, the variant selector. `None` goes back to
+/// [`HlsOptions::new`](crate::HlsOptions::new).
+pub fn set_default_options(options: Option<crate::demux::HlsOptions>) {
+    *DEFAULT_OPTIONS.write().unwrap_or_else(|e| e.into_inner()) = options;
+}
+
+pub(crate) fn default_options() -> crate::demux::HlsOptions {
+    DEFAULT_OPTIONS
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+        .unwrap_or_default()
+}
+
 std::thread_local! {
     static PLAYLIST_URI: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
 }

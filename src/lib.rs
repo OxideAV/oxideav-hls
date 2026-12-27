@@ -87,7 +87,7 @@ pub use fetch::BundledFetch;
 #[cfg(feature = "registry")]
 pub use fetch::{
     Clock, DEFAULT_MAX_RESOURCE_BYTES, Fetch, FetchFactory, RegistryFetch, SystemClock,
-    set_default_fetch, with_playlist_uri,
+    set_default_fetch, set_default_options, with_playlist_uri,
 };
 #[cfg(feature = "registry")]
 pub use hls_error::HlsError;

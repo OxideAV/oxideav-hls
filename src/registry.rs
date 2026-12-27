@@ -8,7 +8,7 @@ use oxideav_core::{
     RuntimeContext,
 };
 
-use crate::demux::{HlsDemuxer, HlsOptions};
+use crate::demux::HlsDemuxer;
 use crate::fetch;
 
 /// The name the demuxer is registered under.
@@ -45,7 +45,9 @@ pub fn probe(p: &ProbeData) -> ProbeScore {
 /// read, and a live one cannot be reloaded); segments are fetched with
 /// the fetcher installed by
 /// [`set_default_fetch`](crate::set_default_fetch), else with the
-/// drivers bundled in `oxideav-source` (`source` feature).
+/// drivers bundled in `oxideav-source` (`source` feature). The
+/// demuxer's options are those of
+/// [`set_default_options`](crate::set_default_options).
 pub fn open(mut input: Box<dyn ReadSeek>, codecs: &dyn CodecResolver) -> Result<Box<dyn Demuxer>> {
     let mut text = Vec::new();
     input
@@ -61,8 +63,8 @@ pub fn open(mut input: Box<dyn ReadSeek>, codecs: &dyn CodecResolver) -> Result<
             "HLS: no fetcher installed (oxideav_hls::set_default_fetch) and the `source` feature is off",
         ));
     };
-    let demuxer =
-        HlsDemuxer::from_playlist_with_resolver(&text, &uri, fetcher, HlsOptions::new(), codecs)?;
+    let options = fetch::default_options();
+    let demuxer = HlsDemuxer::from_playlist_with_resolver(&text, &uri, fetcher, options, codecs)?;
     Ok(Box::new(demuxer))
 }
 

@@ -43,3 +43,8 @@ purecrypto = { version = "0.10", default-features = false, features = ["cipher"]
 [[bench]]
 name = "playlist"
 harness = false
+
+[[bench]]
+name = "demux"
+harness = false
+required-features = ["registry"]

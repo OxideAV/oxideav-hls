@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 use common::*;
 use oxideav_core::{Error, RuntimeContext, SourceRegistry};
+use oxideav_hls::select::VariantSelector;
 use oxideav_hls::{Fetch, HlsDemuxer, HlsOptions, RegistryFetch};
 
 fn context() -> RuntimeContext {
@@ -61,6 +62,27 @@ fn opens_through_the_container_registry() {
         )
         .unwrap();
     assert_eq!(landed, of_stream(&want, 0)[5].pts.unwrap());
+
+    // Options for demuxers opened this way are set process-wide too.
+    oxideav_hls::set_default_options(Some(
+        HlsOptions::new().with_selector(VariantSelector::new().with_manual(Some(0))),
+    ));
+    let demuxer = oxideav_hls::with_playlist_uri(&uri, || {
+        ctx.containers
+            .open_demuxer("hls", Box::new(Cursor::new(playlist.clone())), &ctx.codecs)
+    })
+    .unwrap();
+    assert_eq!(
+        demuxer.streams()[0].params.width,
+        Some(64),
+        "the lower variant"
+    );
+    assert_eq!(
+        demuxer.streams()[0].duration,
+        Some(40_960),
+        "4 s in 1/10240 s"
+    );
+    oxideav_hls::set_default_options(None);
 
     // Without the URI the relative references cannot be resolved, and
     // the error says so.

@@ -234,7 +234,13 @@ enum Parser {
     Fmp4(Box<FragmentDemuxer>),
     /// A transport stream is demuxed a segment at a time; nothing is
     /// kept between segments.
-    Ts,
+    Ts {
+        /// The demuxer of the segment being read, until it is used up.
+        segment: Option<Box<MpegTsDemuxer>>,
+        /// Whole timestamp wraps to add to that segment's packets;
+        /// settled by its first timestamp.
+        shift: Option<i64>,
+    },
 }
 
 /// The segment being read.
@@ -273,6 +279,9 @@ struct Track {
     parser_init: Option<(String, Option<ByteRange>)>,
     local: Vec<Local>,
     pending: VecDeque<Packet>,
+    /// Decode time of `pending`'s first packet in microseconds, once
+    /// worked out.
+    front_time: Option<i64>,
     current: Option<Current>,
     /// The next scheduled segment does not follow the last one read.
     break_before_next: bool,
@@ -303,6 +312,7 @@ impl Track {
             parser_init: None,
             local: Vec::new(),
             pending: VecDeque::new(),
+            front_time: None,
             current: None,
             break_before_next: false,
             finished: false,
@@ -597,7 +607,21 @@ impl HlsDemuxer {
                 "the playlist has no segment with a stream in it",
             ));
         }
+        this.set_stream_durations();
         Ok(this)
+    }
+
+    /// A complete playlist says how long each of its streams is.
+    fn set_stream_durations(&mut self) {
+        for (stream, output) in self.streams.iter_mut().zip(&self.outputs) {
+            let playlist = &self.tracks[output.track].playlist;
+            if !playlist.is_live() && playlist.end_list && stream.duration.is_none() {
+                let total = self.tracks[output.track]
+                    .window_start
+                    .saturating_add(playlist.duration());
+                stream.duration = Some(MICROS.rescale(micros_of(total), stream.time_base));
+            }
+        }
     }
 
     fn fetch_media_playlist(&mut self, uri: &str) -> Res<MediaPlaylist> {
@@ -1124,7 +1148,6 @@ impl HlsDemuxer {
                 Ok(())
             }
             Format::Ts => {
-                self.tracks[t].parser = Parser::Ts;
                 // A map of a transport stream is its PAT and PMT.
                 let data = match init {
                     Some(mut head) => {
@@ -1133,30 +1156,15 @@ impl HlsDemuxer {
                     }
                     None => bytes,
                 };
-                let mut ts =
+                let ts =
                     MpegTsDemuxer::new(Box::new(Cursor::new(data))).map_err(HlsError::Demux)?;
                 let streams = ts.streams().to_vec();
-                self.map_streams(t, &streams);
-                let mut packets = Vec::new();
-                let failure = loop {
-                    match ts.next_packet() {
-                        Ok(p) => packets.push(p),
-                        Err(e) if e.is_eof() => break None,
-                        Err(e) => break Some(e),
-                    }
+                self.tracks[t].parser = Parser::Ts {
+                    segment: Some(Box::new(ts)),
+                    shift: None,
                 };
-                let shift = self.ts_epoch_shift(t, &packets);
-                for mut p in packets {
-                    if shift != 0 {
-                        p.pts = p.pts.map(|v| v.saturating_add(shift));
-                        p.dts = p.dts.map(|v| v.saturating_add(shift));
-                    }
-                    self.emit(t, p);
-                }
-                match failure {
-                    Some(e) => Err(HlsError::Demux(e)),
-                    None => Ok(()),
-                }
+                self.map_streams(t, &streams);
+                Ok(())
             }
         }
     }
@@ -1164,14 +1172,11 @@ impl HlsDemuxer {
     /// MPEG-2 timestamps are 33 bits wide and each segment is read on
     /// its own: the whole number of wraps that puts this segment's
     /// timestamps where the playlist says the segment is.
-    fn ts_epoch_shift(&self, t: usize, packets: &[Packet]) -> i64 {
+    fn ts_epoch_shift(&self, t: usize, first: i64) -> i64 {
         let Some(cur) = &self.tracks[t].current else {
             return 0;
         };
         let (Some(origin), Some(offset)) = (self.origin, self.offset_of(cur.disc)) else {
-            return 0;
-        };
-        let Some(first) = packets.iter().find_map(|p| p.dts.or(p.pts)) else {
             return 0;
         };
         let expected_micros = origin
@@ -1236,6 +1241,9 @@ impl HlsDemuxer {
                     let index = self.streams.len() as u32;
                     let mut info = s.clone();
                     info.index = index;
+                    // What a segment's container says of its length
+                    // is about that segment.
+                    info.duration = None;
                     self.streams.push(info);
                     self.staged.push(None);
                     self.outputs.push(Output {
@@ -1329,6 +1337,47 @@ impl HlsDemuxer {
         if self.tracks[t].finished {
             return Ok(false);
         }
+        let from_ts = match &mut self.tracks[t].parser {
+            Parser::Ts {
+                segment: slot @ Some(_),
+                ..
+            } => {
+                let read = slot.as_mut().map(|d| d.next_packet());
+                if matches!(read, Some(Err(_))) {
+                    // Used up, or broken: either way done with.
+                    *slot = None;
+                }
+                read
+            }
+            _ => None,
+        };
+        match from_ts {
+            Some(Ok(mut p)) => {
+                let known = match &self.tracks[t].parser {
+                    Parser::Ts { shift, .. } => *shift,
+                    _ => Some(0),
+                };
+                let shift = match (known, p.dts.or(p.pts)) {
+                    (Some(s), _) => s,
+                    (None, Some(first)) => {
+                        let s = self.ts_epoch_shift(t, first);
+                        if let Parser::Ts { shift, .. } = &mut self.tracks[t].parser {
+                            *shift = Some(s);
+                        }
+                        s
+                    }
+                    (None, None) => 0,
+                };
+                if shift != 0 {
+                    p.pts = p.pts.map(|v| v.saturating_add(shift));
+                    p.dts = p.dts.map(|v| v.saturating_add(shift));
+                }
+                self.emit(t, p);
+                return Ok(true);
+            }
+            Some(Err(e)) if !e.is_eof() => return Err(HlsError::Demux(e)),
+            _ => {}
+        }
         if let Parser::Fmp4(d) = &mut self.tracks[t].parser {
             match d.poll_event() {
                 Ok(Some(FragmentEvent::Packet(p))) => {
@@ -1364,21 +1413,35 @@ impl HlsDemuxer {
     }
 
     fn next(&mut self) -> Res<Option<Packet>> {
-        let mut best: Option<(usize, i64)> = None;
-        for t in 0..self.tracks.len() {
-            self.fill(t, None)?;
-            if let Some(p) = self.tracks[t].pending.front() {
-                // A packet without a time goes out at once.
-                let time = p
-                    .dts
-                    .or(p.pts)
-                    .map_or(i64::MIN, |ts| to_micros(ts, p.time_base));
-                if best.is_none_or(|(_, b)| time < b) {
-                    best = Some((t, time));
+        let from = if self.tracks.len() == 1 {
+            // Nothing to interleave with.
+            self.fill(0, None)?;
+            0
+        } else {
+            let mut best: Option<(usize, i64)> = None;
+            for t in 0..self.tracks.len() {
+                self.fill(t, None)?;
+                let track = &mut self.tracks[t];
+                if let Some(p) = track.pending.front() {
+                    // A packet without a time goes out at once.
+                    let time = *track.front_time.get_or_insert_with(|| {
+                        p.dts
+                            .or(p.pts)
+                            .map_or(i64::MIN, |ts| to_micros(ts, p.time_base))
+                    });
+                    if best.is_none_or(|(_, b)| time < b) {
+                        best = Some((t, time));
+                    }
                 }
             }
-        }
-        let Some(packet) = best.and_then(|(t, _)| self.tracks[t].pending.pop_front()) else {
+            match best {
+                Some((t, _)) => t,
+                None => return Ok(None),
+            }
+        };
+        let track = &mut self.tracks[from];
+        track.front_time = None;
+        let Some(packet) = track.pending.pop_front() else {
             return Ok(None);
         };
         let stream = packet.stream_index as usize;
@@ -1409,12 +1472,15 @@ impl HlsDemuxer {
             let track = &mut self.tracks[t];
             track.queue.clear();
             track.pending.clear();
+            track.front_time = None;
             track.current = None;
             track.finished = false;
             track.break_before_next = true;
             track.next = track.index_at(at);
-            if let Parser::Fmp4(d) = &mut track.parser {
-                d.flush();
+            match &mut track.parser {
+                Parser::Fmp4(d) => d.flush(),
+                Parser::Ts { segment, .. } => *segment = None,
+                Parser::None => {}
             }
             // The flush kept the parser's initialization section; one
             // that was only scheduled went with the queue.
