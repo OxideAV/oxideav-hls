@@ -143,6 +143,19 @@ pub fn is_playable(variant: &Variant, can_decode: &dyn Fn(&str) -> bool) -> bool
     })
 }
 
+/// `true` when `variant` declares audio and no video: its `CODECS`
+/// lists at least one audio format and no video format, and it has no
+/// `RESOLUTION`. A variant without `CODECS` is not known to be
+/// audio-only.
+pub fn is_audio_only(variant: &Variant) -> bool {
+    let codecs = variant.codecs();
+    variant.resolution.is_none()
+        && codecs.iter().any(|c| c.kind == CodecKind::Audio)
+        && !codecs
+            .iter()
+            .any(|c| matches!(c.kind, CodecKind::Video | CodecKind::Unknown))
+}
+
 /// Indices of the variants of `playlist` that are
 /// [playable](is_playable), in playlist order.
 ///
@@ -231,6 +244,11 @@ pub struct VariantSelector {
     /// to play whatever the throughput. Ignored when it is not among
     /// the candidates.
     pub manual: Option<usize>,
+    /// Let a variant that is [audio only](is_audio_only) be picked
+    /// while one with video is among the candidates (default
+    /// `false`: ladders list an audio-only variant as a last resort,
+    /// and its `BANDWIDTH` says nothing about where it stands).
+    pub allow_audio_only: bool,
 }
 
 impl Default for VariantSelector {
@@ -242,6 +260,7 @@ impl Default for VariantSelector {
             max_bandwidth: None,
             max_resolution: None,
             manual: None,
+            allow_audio_only: false,
         }
     }
 }
@@ -288,6 +307,12 @@ impl VariantSelector {
         self
     }
 
+    /// Set [`VariantSelector::allow_audio_only`].
+    pub fn with_allow_audio_only(mut self, allow_audio_only: bool) -> Self {
+        self.allow_audio_only = allow_audio_only;
+        self
+    }
+
     /// Pick one of `candidates` (indices into `playlist.variants`,
     /// typically from [`playable_variants`]) for a measured
     /// `throughput` in bits per second, given the variant playing now.
@@ -309,6 +334,12 @@ impl VariantSelector {
         }
         // The caps apply only while something is left under them.
         let mut pool: Vec<usize> = candidates.iter().copied().filter(valid).collect();
+        if !self.allow_audio_only {
+            let has_video = |i: &usize| !is_audio_only(&variants[*i]);
+            if pool.iter().any(has_video) {
+                pool.retain(has_video);
+            }
+        }
         if let Some(cap) = self.max_resolution {
             let fits = |i: &usize| {
                 variants[*i]
@@ -540,6 +571,28 @@ mod tests {
         assert_eq!(manual.choose(&mv, &all, Some(1), Some(2)), Some(1));
         // A manual choice that is not playable is not honoured.
         assert_eq!(manual.choose(&mv, &[0, 2], Some(1), None), Some(0));
+    }
+
+    #[test]
+    fn audio_only_variants_are_a_last_resort() {
+        let mut mv = ladder(&[1_000_000, 2_000_000, 9_000_000]);
+        mv.variants[0].codecs = Some("avc1.42c00a,mp4a.40.2".into());
+        mv.variants[2].codecs = Some("mp4a.40.2".into());
+        assert!(is_audio_only(&mv.variants[2]));
+        assert!(!is_audio_only(&mv.variants[0]));
+        assert!(!is_audio_only(&mv.variants[1]), "no CODECS: not known");
+        let sel = VariantSelector::new();
+        let all = [0, 1, 2];
+        assert_eq!(sel.choose(&mv, &all, None, None), Some(1));
+        assert_eq!(sel.choose(&mv, &all, Some(u64::MAX), None), Some(1));
+        assert_eq!(sel.choose(&mv, &[2], None, None), Some(2), "nothing else");
+        let allowing = sel.clone().with_allow_audio_only(true);
+        assert_eq!(allowing.choose(&mv, &all, None, None), Some(2));
+        // A manual choice is honoured as it is.
+        assert_eq!(
+            sel.with_manual(Some(2)).choose(&mv, &all, None, None),
+            Some(2)
+        );
     }
 
     #[test]

@@ -239,15 +239,12 @@ impl Segment {
     /// there is one, else the first. `None` when the segment is not
     /// encrypted.
     pub fn key(&self) -> Option<&Key> {
-        pick_key(&self.keys)
+        self.keys
+            .iter()
+            .find(|k| k.keyformat() == "identity")
+            .or_else(|| self.keys.first())
+            .filter(|k| k.method != KeyMethod::None)
     }
-}
-
-pub(crate) fn pick_key(keys: &[Key]) -> Option<&Key> {
-    keys.iter()
-        .find(|k| k.keyformat() == "identity")
-        .or_else(|| keys.first())
-        .filter(|k| k.method != KeyMethod::None)
 }
 
 setters!(Segment {

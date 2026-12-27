@@ -33,3 +33,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `VariantSelector` (throughput, caps, manual override) and
   `choose_rendition` (by language).
 - A cargo-fuzz harness for the parser, the writer and the helpers.
+- `HlsDemuxer` (feature `registry`, on by default): the packets of one
+  video and one audio rendition on one time line, read a segment at a
+  time through a `Fetch` (any closure, or `RegistryFetch` over a
+  `SourceRegistry`). Fragmented MP4 goes through `oxideav-mp4`'s
+  `FragmentDemuxer`, MPEG-2 transport streams through `oxideav-mpegts`.
+  Byte-range segments and initialization sections, seeking by time,
+  `EXT-X-DISCONTINUITY` (the time line continues), 33-bit timestamp
+  wraps, `AES-128` (CBC, PKCS7, the IV rule of §5.2; `purecrypto`),
+  live playlists reloaded on the schedule of §6.3.4, read-ahead on the
+  caller's thread (`prefetch`) or on a worker (`HlsOptions::threaded`).
+  What cannot be read is a typed `HlsError`: `SAMPLE-AES` and unknown
+  key formats, packed audio and WebVTT segments.
+- Registered as the `hls` container (`register`, `register!`): a probe
+  for `#EXTM3U`, the `.m3u8` extension, and a demuxer factory.
+  `with_playlist_uri` tells it where the playlist came from and
+  `set_default_fetch` what to fetch with; with the `source` feature it
+  falls back to the drivers bundled in `oxideav-source`.

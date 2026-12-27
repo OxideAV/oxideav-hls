@@ -58,13 +58,41 @@
 
 pub mod attr;
 pub mod codecs;
+#[cfg(feature = "registry")]
+mod crypto;
 mod datetime;
+#[cfg(feature = "registry")]
+mod demux;
 mod error;
+#[cfg(feature = "registry")]
+mod fetch;
+#[cfg(feature = "registry")]
+mod hls_error;
+#[cfg(feature = "registry")]
+mod loader;
 mod parse;
 mod playlist;
+#[cfg(feature = "registry")]
+pub mod registry;
 pub mod select;
 pub mod uri;
 mod write;
+
+#[cfg(feature = "registry")]
+pub use crypto::decrypt_aes128_cbc;
+#[cfg(feature = "registry")]
+pub use demux::{HlsDemuxer, HlsOptions, HlsStats};
+#[cfg(feature = "source")]
+pub use fetch::BundledFetch;
+#[cfg(feature = "registry")]
+pub use fetch::{
+    Clock, DEFAULT_MAX_RESOURCE_BYTES, Fetch, FetchFactory, RegistryFetch, SystemClock,
+    set_default_fetch, with_playlist_uri,
+};
+#[cfg(feature = "registry")]
+pub use hls_error::HlsError;
+#[cfg(feature = "registry")]
+pub use registry::{__oxideav_entry, register};
 
 pub use datetime::DateTime;
 pub use error::{PlaylistError, PlaylistErrorKind};
