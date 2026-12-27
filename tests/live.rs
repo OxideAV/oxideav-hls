@@ -420,3 +420,53 @@ fn seeking_inside_an_event_playlist() {
     let rest = drain(&mut hls);
     assert_eq!(of_stream(&rest, 0), video[5..]);
 }
+
+/// A reload that fails is reported once; the next attempt waits its
+/// turn like any other, and reading goes on when the server is back.
+#[test]
+fn a_failed_reload_is_retried_on_schedule() {
+    let store = Store::with_fixtures();
+    let clock = TestClock::new();
+    let uri = format!("{BASE}live/media.m3u8");
+    store.put(&uri, ts_playlist(0, &[0], ""));
+    let mut hls = live(&store, &clock, &uri, HlsOptions::new());
+    let first = ts_packets(fixture("ts/s0.ts")).len();
+    for _ in 0..first {
+        hls.read_packet().unwrap().unwrap();
+    }
+    store.remove(&uri);
+    for _ in 0..3 {
+        let e = hls.read_packet().unwrap_err();
+        assert!(
+            matches!(&e, HlsError::Fetch { uri: u, .. } if *u == uri),
+            "{e}"
+        );
+    }
+    // The target duration once, then half of it before each retry.
+    assert_eq!(clock.sleeps(), [MS(1000), MS(500), MS(500)]);
+    store.put(&uri, ts_playlist(0, &[0, 1], "#EXT-X-ENDLIST\n"));
+    assert_eq!(drain(&mut hls), ts_packets(fixture("ts/s1.ts")));
+    assert_eq!(clock.sleeps().len(), 4);
+}
+
+/// Sequence numbers at the top of their range do not overflow.
+#[test]
+fn media_sequence_numbers_near_the_limit() {
+    let store = Store::with_fixtures();
+    let clock = TestClock::new();
+    let uri = format!("{BASE}live/media.m3u8");
+    let top = u64::MAX - 1;
+    script(
+        &store,
+        &uri,
+        vec![
+            ts_playlist(top, &[0, 1], ""),
+            ts_playlist(top, &[0, 1, 2], "#EXT-X-ENDLIST\n"),
+        ],
+    );
+    let mut hls = live(&store, &clock, &uri, HlsOptions::new());
+    // Numbers past 2^64-1 cannot be told apart, so the segment at the
+    // limit may be read again; nothing wraps around or panics.
+    let got = drain(&mut hls);
+    assert!(of_stream(&got, 0).len() >= 15);
+}

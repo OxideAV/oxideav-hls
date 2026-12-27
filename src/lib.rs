@@ -43,15 +43,28 @@
 //! # 2. A demuxer over a variant
 //!
 //! With the `registry` feature (on by default): `HlsDemuxer` reads
-//! one video and one audio rendition as packets on one timeline —
+//! one video and one audio rendition as packets on one time line —
 //! fragmented MP4 through `oxideav-mp4`, MPEG-2 transport streams
-//! through `oxideav-mpegts` — fetching each segment through a
-//! `Fetch` the caller gives: a closure, or a `SourceRegistry`.
+//! through `oxideav-mpegts`, packed audio — fetching each segment
+//! through a `Fetch` the caller gives: a closure, or a
+//! `SourceRegistry` (`RegistryFetch`). It seeks by time, decrypts
+//! `AES-128` segments, follows discontinuities and reloads live
+//! playlists. `register` installs it as the `hls` container.
 //!
 //! # 3. Choosing
 //!
 //! [`select`]: which variant for a measured throughput and a set of
-//! decodable codecs, and which audio rendition for a language.
+//! decodable codecs, and which audio rendition for a language. The
+//! demuxer applies the choice at segment boundaries (`HlsOptions`,
+//! `HlsDemuxer::set_variant`).
+//!
+//! # Features
+//!
+//! - `registry` (default): the demuxer and everything that needs
+//!   `oxideav-core`. Without it the crate is layer 1 and [`select`],
+//!   with no dependency.
+//! - `source` (default): a fallback fetcher over the drivers bundled
+//!   in `oxideav-source`, for demuxers the container registry opens.
 
 #![warn(missing_docs)]
 #![deny(unsafe_code)]

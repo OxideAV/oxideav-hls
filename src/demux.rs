@@ -932,8 +932,8 @@ impl HlsDemuxer {
             let index = new
                 .index_of_sequence(sequence)
                 .or_else(|| {
-                    (sequence == new.media_sequence + new.segments.len() as u64)
-                        .then_some(new.segments.len())
+                    let end = new.media_sequence.saturating_add(new.segments.len() as u64);
+                    (sequence == end).then_some(new.segments.len())
                 })
                 .or_else(|| new.live_start_index())
                 .unwrap_or(0);
@@ -984,7 +984,17 @@ impl HlsDemuxer {
         }
         let began = clock.now();
         let uri = track.uri.clone();
-        let new = self.fetch_media_playlist(&uri)?;
+        let new = match self.fetch_media_playlist(&uri) {
+            Ok(new) => new,
+            Err(e) => {
+                // A load that failed is a load all the same: the next
+                // one waits its turn instead of following at once.
+                let track = &mut self.tracks[t];
+                track.loaded_at = began;
+                track.changed = false;
+                return Err(e);
+            }
+        };
         self.stats.reloads += 1;
         let track = &mut self.tracks[t];
         track.loaded_at = began;
