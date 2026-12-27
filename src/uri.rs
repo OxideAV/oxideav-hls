@@ -6,9 +6,10 @@
 //! `remove_dot_segments`, recomposed per §5.3.
 //!
 //! One extension beyond the RFC: the base may be a plain file path
-//! (`dir/master.m3u8`, `/srv/hls/master.m3u8`) instead of an absolute
-//! URI, because that is how a local playlist is usually named. The
-//! result is then a path too, and a relative base stays relative.
+//! (`dir/master.m3u8`, `/srv/hls/master.m3u8`, `C:/hls/master.m3u8`)
+//! instead of an absolute URI, because that is how a local playlist is
+//! usually named. The result is then a path too, and a relative base
+//! stays relative. The tests hold all 42 examples of §5.4.
 
 use std::fmt;
 
@@ -44,14 +45,15 @@ struct Parts<'a> {
     fragment: Option<&'a str>,
 }
 
-/// `scheme = ALPHA *( ALPHA / DIGIT / "+" / "-" / "." )` (§3.1). A
-/// single letter is taken as a drive letter, not a scheme.
-fn scheme_of(s: &str) -> Option<&str> {
+/// `scheme = ALPHA *( ALPHA / DIGIT / "+" / "-" / "." )` (§3.1).
+/// With `drive_letters`, a single letter is taken as the drive of a
+/// file path (`C:/media/a.m3u8`), not as a scheme.
+fn scheme_of(s: &str, drive_letters: bool) -> Option<&str> {
     let colon = s.find(':')?;
     let scheme = &s[..colon];
     let mut bytes = scheme.bytes();
     let first = bytes.next()?;
-    if !first.is_ascii_alphabetic() || scheme.len() < 2 {
+    if !first.is_ascii_alphabetic() || (drive_letters && scheme.len() < 2) {
         return None;
     }
     bytes
@@ -59,7 +61,7 @@ fn scheme_of(s: &str) -> Option<&str> {
         .then_some(scheme)
 }
 
-fn split(s: &str) -> Parts<'_> {
+fn split(s: &str, drive_letters: bool) -> Parts<'_> {
     let (rest, fragment) = match s.find('#') {
         Some(i) => (&s[..i], Some(&s[i + 1..])),
         None => (s, None),
@@ -68,7 +70,7 @@ fn split(s: &str) -> Parts<'_> {
         Some(i) => (&rest[..i], Some(&rest[i + 1..])),
         None => (rest, None),
     };
-    let scheme = scheme_of(rest);
+    let scheme = scheme_of(rest, drive_letters);
     let rest = match scheme {
         Some(sc) => &rest[sc.len() + 1..],
         None => rest,
@@ -172,7 +174,7 @@ fn check(s: &str) -> Result<(), UriError> {
 /// ```
 pub fn resolve(base: &str, reference: &str) -> Result<String, UriError> {
     check(reference)?;
-    let r = split(reference);
+    let r = split(reference, false);
     if r.scheme.is_some() {
         // A URI of its own: nothing of the base is used.
         let mut out = String::with_capacity(reference.len());
@@ -193,7 +195,8 @@ pub fn resolve(base: &str, reference: &str) -> Result<String, UriError> {
         return Err(UriError::NoBase);
     }
     check(base)?;
-    let b = split(base);
+    // The base may be a file path, drive letter and all.
+    let b = split(base, true);
     // A base that is a bare relative file path keeps `..` it cannot cancel.
     let plain_relative = b.scheme.is_none() && b.authority.is_none() && !b.path.starts_with('/');
     let clean = |p: &str| {
@@ -261,14 +264,16 @@ fn recompose(
     }
 }
 
-/// The scheme of `uri`, ASCII-lowercased, when it has one.
+/// The scheme of `uri`, ASCII-lowercased, when it has one. A single
+/// letter before the colon is read as the drive letter of a file path,
+/// not as a scheme.
 pub fn scheme(uri: &str) -> Option<String> {
-    scheme_of(uri).map(str::to_ascii_lowercase)
+    scheme_of(uri, true).map(str::to_ascii_lowercase)
 }
 
 /// `true` when `uri` stands on its own (has a scheme) and needs no base.
 pub fn is_absolute(uri: &str) -> bool {
-    scheme_of(uri).is_some()
+    scheme_of(uri, true).is_some()
 }
 
 #[cfg(test)]
@@ -281,9 +286,7 @@ mod tests {
     #[test]
     fn normal_examples() {
         for (r, want) in [
-            ("ftp:h", "ftp:h"),
-            // A lone letter before the colon is read as a drive letter.
-            ("g:h", "http://a/b/c/g:h"),
+            ("g:h", "g:h"),
             ("g", "http://a/b/c/g"),
             ("./g", "http://a/b/c/g"),
             ("g/", "http://a/b/c/g/"),
@@ -333,6 +336,8 @@ mod tests {
             ("g?y/../x", "http://a/b/c/g?y/../x"),
             ("g#s/./x", "http://a/b/c/g#s/./x"),
             ("g#s/../x", "http://a/b/c/g#s/../x"),
+            // "for strict parsers"
+            ("http:g", "http:g"),
         ] {
             assert_eq!(resolve(BASE, r).unwrap(), want, "reference {r:?}");
         }
