@@ -48,3 +48,7 @@ harness = false
 name = "demux"
 harness = false
 required-features = ["registry"]
+
+[[example]]
+name = "hlsdump"
+required-features = ["source"]

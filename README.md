@@ -239,8 +239,14 @@ packets against those of the segments joined end to end and read by
 `oxideav-mp4` and `oxideav-mpegts`, and run without ffmpeg and without
 a network.
 
-`fuzz/` is a cargo-fuzz harness over the parser, the writer and the
-helpers: `cargo +nightly fuzz run parse_playlist`.
+`fuzz/` holds two cargo-fuzz harnesses: `parse_playlist` (the parser,
+the writer — read back and compared — and the helpers) and
+`demux_playlist` (the demuxer driven by a mutated playlist over real
+segments served from memory: scheduling, byte ranges, keys, reloads,
+seeks, variant changes). `cargo +nightly fuzz run parse_playlist`.
+
+`cargo run --example hlsdump -- master.m3u8 --packets` prints the
+streams and packets of a presentation on disk.
 
 `cargo bench` times the parser (`playlist`) and the demuxer against
 the containers' own (`demux`).

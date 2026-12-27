@@ -8,17 +8,18 @@ rust-version = "1.95"
 [package.metadata]
 cargo-fuzz = true
 
-# The playlist model needs nothing but the crate itself, so the harness
-# builds it without the demuxer and its container dependencies. The
-# number readers of `attr` are reached through the
+# The number readers of `attr` are reached through the
 # `#[doc(hidden)] pub mod __fuzz` re-export gated on the `fuzz` feature.
+# `registry` is the demuxer (`demux_playlist`); the `source` feature and
+# its file drivers stay off: the harness fetches from memory only.
 [dependencies]
 libfuzzer-sys = "0.4"
+oxideav-core = "0.1"
 
 [dependencies.oxideav-hls]
 path = ".."
 default-features = false
-features = ["fuzz"]
+features = ["fuzz", "registry"]
 
 # Detach from the umbrella workspace so `cargo build` at the workspace
 # root does not try to resolve the fuzz crate (and its libfuzzer-sys
@@ -32,5 +33,11 @@ debug = 1
 [[bin]]
 name = "parse_playlist"
 path = "fuzz_targets/parse_playlist.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "demux_playlist"
+path = "fuzz_targets/demux_playlist.rs"
 test = false
 doc = false

@@ -59,5 +59,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `HlsOptions::adaptive` — happens at a segment boundary; the streams
   keep their indices and time bases and `stream_params_generation`
   says when their parameters were replaced.
+- A second cargo-fuzz harness, `demux_playlist`: the demuxer under a
+  mutated playlist, over real segments served from memory.
+- `examples/hlsdump`: the streams and packets of a presentation on
+  disk.
 - Benchmarks: `playlist` (parser and writer) and `demux` (the demuxer
   against `oxideav-mp4` and `oxideav-mpegts` on the same bytes).
