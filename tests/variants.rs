@@ -366,3 +366,70 @@ fn audio_inside_the_variant_needs_no_second_playlist() {
     let want = ts_packets(concat(&["ts/s0.ts", "ts/s1.ts", "ts/s2.ts", "ts/s3.ts"]));
     assert_eq!(drain(&mut hls).len(), want.len());
 }
+
+/// Renditions may count time in different units. The stream keeps the
+/// time base it was announced with; packets of the other rendition are
+/// converted to it.
+#[test]
+fn a_variant_with_another_time_scale_keeps_the_streams_time_base() {
+    let store = Store::with_fixtures();
+    let uri = format!("{BASE}fmp4/scales.m3u8");
+    store.put(
+        &uri,
+        "#EXTM3U\n\
+         #EXT-X-STREAM-INF:BANDWIDTH=11168,RESOLUTION=64x48,CODECS=\"avc1.42c00a\"\nlow.m3u8\n\
+         #EXT-X-STREAM-INF:BANDWIDTH=11200,RESOLUTION=64x48,CODECS=\"avc1.42c00a\"\n../fmp4_90k/media.m3u8\n",
+    );
+    // The same pictures, timed in 1/90000 s.
+    let other = mp4_packets(concat(&[
+        "fmp4_90k/init.mp4",
+        "fmp4_90k/v_0.m4s",
+        "fmp4_90k/v_1.m4s",
+        "fmp4_90k/v_2.m4s",
+        "fmp4_90k/v_3.m4s",
+    ]));
+    let low = mp4_packets(concat(&LOW));
+    assert_eq!(other[1].pts.unwrap() - other[0].pts.unwrap(), 18_000);
+    assert_eq!(low[1].pts.unwrap() - low[0].pts.unwrap(), 2_048);
+
+    let options = HlsOptions::new()
+        .with_read_ahead_segments(0)
+        .with_selector(VariantSelector::new().with_start(StartAt::Lowest));
+    let mut hls = HlsDemuxer::open(&uri, store.fetcher(), options).unwrap();
+    let time_base = hls.streams()[0].time_base;
+    assert_eq!((time_base.0.num, time_base.0.den), (1, 10_240));
+    let mut got = Vec::new();
+    for _ in 0..5 {
+        got.push(hls.next_packet().unwrap());
+    }
+    assert!(hls.set_variant(Some(1)));
+    while let Some(p) = hls.read_packet().unwrap() {
+        got.push(p);
+    }
+    assert_eq!(hls.variant(), Some(1));
+    assert_eq!(
+        hls.streams()[0].time_base,
+        time_base,
+        "announced once, kept"
+    );
+    assert_eq!(got.len(), 20);
+    for (i, p) in got.iter().enumerate() {
+        assert_eq!(p.time_base, time_base, "packet {i}");
+        let source = if i < 5 { &low[i] } else { &other[i] };
+        assert_eq!(p.data, source.data, "packet {i}");
+        assert_eq!(p.duration, Some(2_048), "18000/90000 s is 2048/10240 s");
+    }
+    // Each rendition's own timestamps, in the stream's unit. (This
+    // second rendition was made in a run of its own and starts 46 ms
+    // earlier than the first; a ladder made in one go lines up.)
+    for (i, p) in got.iter().enumerate() {
+        let want = if i < 5 {
+            low[i].pts.unwrap()
+        } else {
+            other[i].pts.unwrap() * 10_240 / 90_000
+        };
+        assert_eq!(p.pts, Some(want), "packet {i}");
+        assert_eq!(p.dts, Some(want), "packet {i}");
+    }
+    assert_eq!(other[5].pts.unwrap() % 225, 0, "an exact conversion");
+}

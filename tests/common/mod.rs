@@ -56,7 +56,7 @@ impl Store {
     pub fn with_fixtures() -> Self {
         let store = Self::new();
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
-        for dir in ["fmp4", "ts", "aes", "range_fmp4", "range_ts"] {
+        for dir in ["fmp4", "fmp4_90k", "ts", "aes", "range_fmp4", "range_ts"] {
             for entry in std::fs::read_dir(root.join(dir)).unwrap() {
                 let name = entry.unwrap().file_name().into_string().unwrap();
                 let rel = format!("{dir}/{name}");

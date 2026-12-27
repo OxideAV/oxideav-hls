@@ -20,6 +20,13 @@ mkdir -p fmp4 && (cd fmp4 && $FF $SRC_V $SRC_A \
   -var_stream_map "v:0,agroup:aud,name:low v:1,agroup:aud,name:high a:0,agroup:aud,language:en,name:audio" \
   "%v.m3u8")
 
+# 1b. The lower video rendition again, counting time in 1/90000 s
+#     instead of 1/10240 s (a variant change across time scales).
+mkdir -p fmp4_90k && (cd fmp4_90k && $FF $SRC_V -map 0:v $ENC_V -crf 40 \
+  -f hls -hls_time 1 -hls_playlist_type vod -hls_segment_type fmp4 \
+  -hls_segment_options video_track_timescale=90000 \
+  -hls_fmp4_init_filename "init.mp4" -hls_segment_filename "v_%d.m4s" media.m3u8)
+
 # 2. MPEG-TS: one variant, audio and video in the same segments.
 mkdir -p ts && (cd ts && $FF $SRC_V $SRC_A -map 0:v -map 1:a $ENC_V -crf 40 $ENC_A \
   -f hls -hls_time 1 -hls_playlist_type vod -hls_segment_type mpegts \
