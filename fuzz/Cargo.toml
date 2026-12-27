@@ -1,0 +1,36 @@
+[package]
+name = "oxideav-hls-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+rust-version = "1.95"
+
+[package.metadata]
+cargo-fuzz = true
+
+# The playlist model needs nothing but the crate itself, so the harness
+# builds it without the demuxer and its container dependencies. The
+# number readers of `attr` are reached through the
+# `#[doc(hidden)] pub mod __fuzz` re-export gated on the `fuzz` feature.
+[dependencies]
+libfuzzer-sys = "0.4"
+
+[dependencies.oxideav-hls]
+path = ".."
+default-features = false
+features = ["fuzz"]
+
+# Detach from the umbrella workspace so `cargo build` at the workspace
+# root does not try to resolve the fuzz crate (and its libfuzzer-sys
+# pull-in).
+[workspace]
+members = ["."]
+
+[profile.release]
+debug = 1
+
+[[bin]]
+name = "parse_playlist"
+path = "fuzz_targets/parse_playlist.rs"
+test = false
+doc = false

@@ -1,0 +1,83 @@
+//! HTTP Live Streaming (RFC 8216) for oxideav, in three layers. Each is
+//! usable without the next.
+//!
+//! # 1. The playlist model
+//!
+//! Text in, a typed [`Playlist`] out, with no I/O and — without the
+//! default features — no dependency. [`Playlist::parse`] reads a
+//! Multivariant Playlist (variants, renditions, I-frame variants,
+//! session data and keys) or a Media Playlist (segments with their
+//! byte ranges, keys, initialization sections, discontinuities and
+//! dates); `Display` writes one back. [`uri::resolve`] resolves the
+//! URIs against the playlist's own, [`codecs`] names the codecs of a
+//! `CODECS` attribute, and [`MediaPlaylist`] answers what a player
+//! asks: [`duration`](MediaPlaylist::duration),
+//! [`segment_at`](MediaPlaylist::segment_at),
+//! [`program_date_time`](MediaPlaylist::program_date_time),
+//! [`live_start_index`](MediaPlaylist::live_start_index).
+//!
+//! ```
+//! use std::time::Duration;
+//! use oxideav_hls::{KeyMethod, Playlist};
+//!
+//! let text = "#EXTM3U\n\
+//!     #EXT-X-VERSION:7\n\
+//!     #EXT-X-TARGETDURATION:4\n\
+//!     #EXT-X-MAP:URI=\"init.mp4\"\n\
+//!     #EXT-X-KEY:METHOD=AES-128,URI=\"key.bin\"\n\
+//!     #EXTINF:4.0,\n\
+//!     seg0.m4s\n\
+//!     #EXTINF:3.2,\n\
+//!     seg1.m4s\n\
+//!     #EXT-X-ENDLIST\n";
+//! let media = Playlist::parse(text).unwrap().into_media().unwrap();
+//! assert_eq!(media.duration(), Duration::from_millis(7200));
+//! let seg = &media.segments[1];
+//! assert_eq!(seg.resolved_uri("https://example.com/v/720p.m3u8").unwrap(), "https://example.com/v/seg1.m4s");
+//! let key = seg.key().unwrap();
+//! assert_eq!(key.method, KeyMethod::Aes128);
+//! // No IV attribute: the Media Sequence Number is the IV (RFC 8216 §5.2).
+//! assert_eq!(key.iv_for(seg.media_sequence)[15], 1);
+//! ```
+//!
+//! # 2. A demuxer over a variant
+//!
+//! With the `registry` feature (on by default): `HlsDemuxer` reads
+//! one video and one audio rendition as packets on one timeline —
+//! fragmented MP4 through `oxideav-mp4`, MPEG-2 transport streams
+//! through `oxideav-mpegts` — fetching each segment through a
+//! `Fetch` the caller gives: a closure, or a `SourceRegistry`.
+//!
+//! # 3. Choosing
+//!
+//! [`select`]: which variant for a measured throughput and a set of
+//! decodable codecs, and which audio rendition for a language.
+
+#![warn(missing_docs)]
+#![deny(unsafe_code)]
+
+pub mod attr;
+pub mod codecs;
+mod datetime;
+mod error;
+mod parse;
+mod playlist;
+pub mod select;
+pub mod uri;
+mod write;
+
+pub use datetime::DateTime;
+pub use error::{PlaylistError, PlaylistErrorKind};
+pub use parse::ParseOptions;
+pub use playlist::{
+    ByteRange, ClosedCaptions, DateRange, HdcpLevel, IFrameVariant, Key, KeyMethod, Map,
+    MediaPlaylist, MultivariantPlaylist, Playlist, PlaylistType, Rendition, RenditionType,
+    Resolution, Segment, SessionData, Start, Variant, VideoRange,
+};
+
+/// Internals for the fuzz harness in `fuzz/`; not part of the API.
+#[cfg(feature = "fuzz")]
+#[doc(hidden)]
+pub mod __fuzz {
+    pub use crate::attr::{parse_decimal_float, parse_decimal_integer, parse_seconds};
+}
