@@ -41,3 +41,9 @@ name = "demux_playlist"
 path = "fuzz_targets/demux_playlist.rs"
 test = false
 doc = false
+
+[[bin]]
+name = "segment"
+path = "fuzz_targets/segment.rs"
+test = false
+doc = false

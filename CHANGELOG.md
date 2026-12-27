@@ -43,8 +43,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   wraps, `AES-128` (CBC, PKCS7, the IV rule of §5.2; `purecrypto`),
   live playlists reloaded on the schedule of §6.3.4, read-ahead on the
   caller's thread (`prefetch`) or on a worker (`HlsOptions::threaded`).
-  What cannot be read is a typed `HlsError`: `SAMPLE-AES` and unknown
-  key formats, packed audio and WebVTT segments.
+  Packed audio segments (§3.4): ADTS AAC, MPEG audio, AC-3 and E-AC-3
+  frames, timed from the segment's ID3 timestamp tag. What cannot be
+  read is a typed `HlsError`: `SAMPLE-AES`, unknown key formats, WebVTT
+  segments.
 - Registered as the `hls` container (`register`, `register!`): a probe
   for `#EXTM3U`, the `.m3u8` extension, and a demuxer factory.
   `with_playlist_uri` tells it where the playlist came from and
@@ -59,8 +61,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `HlsOptions::adaptive` — happens at a segment boundary; the streams
   keep their indices and time bases and `stream_params_generation`
   says when their parameters were replaced.
-- A second cargo-fuzz harness, `demux_playlist`: the demuxer under a
-  mutated playlist, over real segments served from memory.
+- Two more cargo-fuzz harnesses: `demux_playlist` (the demuxer under
+  a mutated playlist, over real segments served from memory) and
+  `segment` (a mutated segment under fixed playlists).
 - `examples/hlsdump`: the streams and packets of a presentation on
   disk.
 - Benchmarks: `playlist` (parser and writer) and `demux` (the demuxer

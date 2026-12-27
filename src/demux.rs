@@ -16,6 +16,7 @@ use crate::crypto;
 use crate::fetch::{Clock, Fetch, SystemClock};
 use crate::hls_error::HlsError;
 use crate::loader::Loader;
+use crate::packed;
 use crate::parse::ParseOptions;
 use crate::playlist::{
     ByteRange, Key, KeyMethod, MediaPlaylist, MultivariantPlaylist, Playlist, Rendition,
@@ -241,6 +242,8 @@ enum Parser {
         /// settled by its first timestamp.
         shift: Option<i64>,
     },
+    /// Packed audio: a segment is split into its frames at once.
+    Packed,
 }
 
 /// The segment being read.
@@ -359,7 +362,8 @@ struct Output {
 /// Given a playlist URI and a [`Fetch`], it reads the playlist (and,
 /// for a Multivariant Playlist, picks a variant and an audio
 /// rendition), then fetches each Media Segment as it is needed:
-/// fragmented MP4 after its `EXT-X-MAP`, or MPEG-2 transport stream.
+/// fragmented MP4 after its `EXT-X-MAP`, MPEG-2 transport stream, or
+/// packed audio.
 /// `AES-128` segments are decrypted. A live playlist is reloaded on
 /// the schedule of RFC 8216 §6.3.4.
 ///
@@ -453,6 +457,8 @@ fn resolve(base: &str, reference: &str) -> Res<String> {
 enum Format {
     Fmp4,
     Ts,
+    /// Packed audio (§3.4).
+    Packed,
 }
 
 fn sniff(bytes: &[u8]) -> Res<Format> {
@@ -486,16 +492,14 @@ fn sniff(bytes: &[u8]) -> Res<Format> {
     if bytes.first() == Some(&0x47) && (bytes.len() <= 188 || bytes[188] == 0x47) {
         return Ok(Format::Ts);
     }
+    if packed::looks_packed(bytes) {
+        return Ok(Format::Packed);
+    }
     Err(HlsError::UnsupportedSegment(
-        if bytes.starts_with(b"ID3")
-            || bytes.starts_with(&[0xFF, 0xF1])
-            || bytes.starts_with(&[0xFF, 0xF9])
-        {
-            "packed audio (RFC 8216 section 3.4) is not read"
-        } else if bytes.starts_with(b"WEBVTT") || bytes.starts_with(b"\xEF\xBB\xBFWEBVTT") {
+        if bytes.starts_with(b"WEBVTT") || bytes.starts_with(b"\xEF\xBB\xBFWEBVTT") {
             "WebVTT (RFC 8216 section 3.5) is not read"
         } else {
-            "neither fragmented MP4 nor an MPEG-2 transport stream"
+            "not fragmented MP4, an MPEG-2 transport stream or packed audio"
         },
     ))
 }
@@ -1166,6 +1170,32 @@ impl HlsDemuxer {
                 self.map_streams(t, &streams);
                 Ok(())
             }
+            Format::Packed => {
+                self.tracks[t].parser = Parser::Packed;
+                // Where the playlist puts the segment: the time of a
+                // segment that does not state its own, and the wrap
+                // count of one that does.
+                let expected = self.expected_ts(t);
+                let split = packed::split(&bytes, expected.unwrap_or(0));
+                let Some(stream) = split.stream else {
+                    return Err(HlsError::UnsupportedSegment(
+                        "a packed audio segment without an audio frame",
+                    ));
+                };
+                self.map_streams(t, std::slice::from_ref(&stream));
+                let shift = match (split.tagged, expected) {
+                    (Some(first), Some(_)) => self.ts_epoch_shift(t, first as i64),
+                    _ => 0,
+                };
+                for mut p in split.packets {
+                    if shift != 0 {
+                        p.pts = p.pts.map(|v| v.saturating_add(shift));
+                        p.dts = p.dts.map(|v| v.saturating_add(shift));
+                    }
+                    self.emit(t, p);
+                }
+                Ok(())
+            }
         }
     }
 
@@ -1173,18 +1203,23 @@ impl HlsDemuxer {
     /// its own: the whole number of wraps that puts this segment's
     /// timestamps where the playlist says the segment is.
     fn ts_epoch_shift(&self, t: usize, first: i64) -> i64 {
-        let Some(cur) = &self.tracks[t].current else {
+        let Some(expected) = self.expected_ts(t) else {
             return 0;
         };
-        let (Some(origin), Some(offset)) = (self.origin, self.offset_of(cur.disc)) else {
-            return 0;
-        };
+        let wraps = (expected.saturating_sub(first) as f64 / TS_WRAP as f64).round() as i64;
+        wraps.saturating_mul(TS_WRAP)
+    }
+
+    /// The 90 kHz timestamp the playlist expects at the start of the
+    /// segment track `t` is reading; `None` while the time line or the
+    /// segment's period is not yet placed on it.
+    fn expected_ts(&self, t: usize) -> Option<i64> {
+        let cur = self.tracks[t].current.as_ref()?;
+        let (origin, offset) = (self.origin?, self.offset_of(cur.disc)?);
         let expected_micros = origin
             .saturating_add(micros_of(cur.start))
             .saturating_sub(offset);
-        let expected = MICROS.rescale(expected_micros, TimeBase::new(1, 90_000));
-        let wraps = (expected.saturating_sub(first) as f64 / TS_WRAP as f64).round() as i64;
-        wraps.saturating_mul(TS_WRAP)
+        Some(MICROS.rescale(expected_micros, packed::TIME_BASE))
     }
 
     fn offset_of(&self, disc: u64) -> Option<i64> {
@@ -1480,7 +1515,7 @@ impl HlsDemuxer {
             match &mut track.parser {
                 Parser::Fmp4(d) => d.flush(),
                 Parser::Ts { segment, .. } => *segment = None,
-                Parser::None => {}
+                Parser::None | Parser::Packed => {}
             }
             // The flush kept the parser's initialization section; one
             // that was only scheduled went with the queue.

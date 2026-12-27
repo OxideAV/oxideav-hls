@@ -394,7 +394,15 @@ fn what_cannot_be_opened() {
         ),
         Err(HlsError::InvalidPlaylist(_))
     ));
-    // Packed audio and WebVTT segments are named for what they are.
+    // A WebVTT segment, and a packed audio segment with a tag and no
+    // audio, are named for what they are.
+    store.put(&format!("{BASE}fmp4/s.vtt"), b"WEBVTT\n\n".to_vec());
+    let e = open(
+        "v.m3u8",
+        "#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXTINF:1,\ns.vtt\n#EXT-X-ENDLIST\n",
+    )
+    .unwrap_err();
+    assert!(e.to_string().contains("WebVTT"), "{e}");
     store.put(
         &format!("{BASE}fmp4/a.aac"),
         b"ID3\x04\x00\x00\x00\x00\x00\x00".to_vec(),

@@ -115,8 +115,11 @@ while let Some(packet) = hls.read_packet()? {
 
 - **Segments**: fragmented MP4 (its `EXT-X-MAP` initialization
   section, then each segment, through `oxideav-mp4`'s
-  `FragmentDemuxer`) and MPEG-2 transport streams (through
-  `oxideav-mpegts`); whole resources or byte ranges of one file.
+  `FragmentDemuxer`), MPEG-2 transport streams (through
+  `oxideav-mpegts`) and packed audio (§3.4: ADTS AAC, MPEG audio,
+  AC-3 and E-AC-3 frames behind the ID3 tag that times them); whole
+  resources or byte ranges of one file. The format is told from the
+  bytes, not from the name.
 - **One time line**: the timestamps are the segments' own, so a
   playlist without discontinuities gives exactly the packets of its
   segments joined end to end. A separate audio rendition is
@@ -150,8 +153,7 @@ while let Some(packet) = hls.read_packet()? {
   decrypted or parsed is one `HlsError`, and the next read goes on
   with the segment after it.
 
-Not read: packed audio segments (§3.4: ADTS, MP3, AC-3 with an ID3
-timestamp), WebVTT subtitle renditions, `SAMPLE-AES`, and AES-128
+Not read: WebVTT subtitle renditions, `SAMPLE-AES`, and AES-128
 byte-range segments of I-frame playlists. Each is reported as what it
 is.
 
@@ -239,11 +241,13 @@ packets against those of the segments joined end to end and read by
 `oxideav-mp4` and `oxideav-mpegts`, and run without ffmpeg and without
 a network.
 
-`fuzz/` holds two cargo-fuzz harnesses: `parse_playlist` (the parser,
-the writer — read back and compared — and the helpers) and
+`fuzz/` holds three cargo-fuzz harnesses: `parse_playlist` (the
+parser, the writer — read back and compared — and the helpers),
 `demux_playlist` (the demuxer driven by a mutated playlist over real
 segments served from memory: scheduling, byte ranges, keys, reloads,
-seeks, variant changes). `cargo +nightly fuzz run parse_playlist`.
+seeks, variant changes) and `segment` (a mutated segment: format
+sniffing, the ID3 tag and frames of packed audio, the hand-over to the
+container readers). `cargo +nightly fuzz run parse_playlist`.
 
 `cargo run --example hlsdump -- master.m3u8 --packets` prints the
 streams and packets of a presentation on disk.

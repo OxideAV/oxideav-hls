@@ -47,7 +47,7 @@ pub enum HlsError {
         keyformat: String,
     },
     /// A segment is in a format this crate does not read (it reads
-    /// fragmented MP4 and MPEG-2 transport streams).
+    /// fragmented MP4, MPEG-2 transport streams and packed audio).
     UnsupportedSegment(&'static str),
     /// No variant of the Multivariant Playlist can be played with the
     /// codecs given as decodable.

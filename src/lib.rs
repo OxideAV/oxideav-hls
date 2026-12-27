@@ -70,6 +70,8 @@ mod fetch;
 mod hls_error;
 #[cfg(feature = "registry")]
 mod loader;
+#[cfg(feature = "registry")]
+mod packed;
 mod parse;
 mod playlist;
 #[cfg(feature = "registry")]
