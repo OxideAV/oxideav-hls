@@ -25,6 +25,21 @@ use crate::playlist::ByteRange;
 pub trait Fetch: Send {
     /// Fetch `uri`, or `range` of it.
     fn fetch(&mut self, uri: &str, range: Option<ByteRange>) -> Result<Vec<u8>>;
+
+    /// [`fetch`](Self::fetch), and where the bytes came from when that
+    /// is not `uri`: the URI that answered after an HTTP redirect.
+    /// The relative URIs of a playlist are resolved against the place
+    /// it was found (RFC 3986 §5.1.3), so a fetcher that follows
+    /// redirects says so here; the demuxer goes on asking for the
+    /// playlist by the URI it was given. `None` — what a fetcher that
+    /// only has [`fetch`](Self::fetch) answers — means `uri` itself.
+    fn fetch_located(
+        &mut self,
+        uri: &str,
+        range: Option<ByteRange>,
+    ) -> Result<(Vec<u8>, Option<String>)> {
+        self.fetch(uri, range).map(|bytes| (bytes, None))
+    }
 }
 
 impl<F> Fetch for F
@@ -39,6 +54,14 @@ where
 impl Fetch for Box<dyn Fetch> {
     fn fetch(&mut self, uri: &str, range: Option<ByteRange>) -> Result<Vec<u8>> {
         (**self).fetch(uri, range)
+    }
+
+    fn fetch_located(
+        &mut self,
+        uri: &str,
+        range: Option<ByteRange>,
+    ) -> Result<(Vec<u8>, Option<String>)> {
+        (**self).fetch_located(uri, range)
     }
 }
 
@@ -267,6 +290,46 @@ pub(crate) fn current_playlist_uri() -> Option<String> {
     PLAYLIST_URI.with(|slot| slot.borrow().clone())
 }
 
+std::thread_local! {
+    /// The last resource a source driver said it opened on this
+    /// thread: the URI it was asked for and where it was found.
+    static OPENED: std::cell::RefCell<Option<(String, String)>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Tell the registry-opened demuxer what was just opened on this
+/// thread: the resource asked for as `requested` was found at
+/// `located` (the same URI unless a redirect was followed).
+///
+/// This is for source drivers, or the wrappers an application puts
+/// around them. A program that opens its inputs with
+/// `sources.open(uri)` and hands the bytes to the container registry
+/// in the next breath — on a worker thread, in code that knows
+/// nothing of HLS — cannot be made to call [`with_playlist_uri`]; a
+/// driver that notes each open here gives the playlist its URI all
+/// the same, and one that follows redirects gives the URI the
+/// playlist's relative references are resolved against.
+///
+/// The note is used by the next playlist the registry opens on this
+/// thread and then forgotten. Inside a [`with_playlist_uri`] scope it
+/// is only used when it is about the URI of that scope.
+pub fn note_opened_uri(requested: &str, located: &str) {
+    OPENED.with(|slot| *slot.borrow_mut() = Some((requested.to_owned(), located.to_owned())));
+}
+
+/// The URI of the playlist the registry is opening on this thread and
+/// the URI it was found at: from the [`with_playlist_uri`] scope,
+/// refined by — or, with no scope, taken from — the last
+/// [`note_opened_uri`], which is used up.
+pub(crate) fn playlist_location() -> (String, String) {
+    let note = OPENED.with(|slot| slot.borrow_mut().take());
+    match (current_playlist_uri(), note) {
+        (Some(uri), Some((requested, located))) if requested == uri => (uri, located),
+        (Some(uri), _) => (uri.clone(), uri),
+        (None, Some((requested, located))) => (requested, located),
+        (None, None) => Default::default(),
+    }
+}
+
 /// The demuxer's sense of time: when a fetch began and ended (for the
 /// throughput estimate) and how long to wait before a live playlist
 /// may be reloaded (RFC 8216 §6.3.4).
@@ -369,6 +432,61 @@ mod tests {
             assert_eq!(current_playlist_uri().as_deref(), Some("a"));
         });
         assert_eq!(current_playlist_uri(), None);
+    }
+
+    #[test]
+    fn opened_note_gives_or_refines_the_playlist_uri() {
+        let pair = |a: &str, b: &str| (a.to_owned(), b.to_owned());
+        assert_eq!(playlist_location(), pair("", ""));
+        // No scope: the note is the URI, once.
+        note_opened_uri("http://a/m.m3u8", "http://cdn/x/m.m3u8");
+        assert_eq!(
+            playlist_location(),
+            pair("http://a/m.m3u8", "http://cdn/x/m.m3u8")
+        );
+        assert_eq!(playlist_location(), pair("", ""));
+        // A scope about the same URI: the note says where it was found.
+        note_opened_uri("http://a/m.m3u8", "http://cdn/x/m.m3u8");
+        with_playlist_uri("http://a/m.m3u8", || {
+            assert_eq!(
+                playlist_location(),
+                pair("http://a/m.m3u8", "http://cdn/x/m.m3u8")
+            );
+            assert_eq!(
+                playlist_location(),
+                pair("http://a/m.m3u8", "http://a/m.m3u8")
+            );
+        });
+        // A scope about another URI wins over a note left behind.
+        note_opened_uri("http://a/other.mp4", "http://cdn/other.mp4");
+        with_playlist_uri("b.m3u8", || {
+            assert_eq!(playlist_location(), pair("b.m3u8", "b.m3u8"));
+        });
+        assert_eq!(playlist_location(), pair("", ""));
+    }
+
+    #[test]
+    fn located_defaults_to_the_uri_asked_for() {
+        let mut f = |_: &str, _: Option<ByteRange>| Ok(vec![1u8]);
+        assert_eq!(f.fetch_located("u", None).unwrap(), (vec![1u8], None));
+        struct Moved;
+        impl Fetch for Moved {
+            fn fetch(&mut self, uri: &str, range: Option<ByteRange>) -> Result<Vec<u8>> {
+                self.fetch_located(uri, range).map(|(b, _)| b)
+            }
+            fn fetch_located(
+                &mut self,
+                uri: &str,
+                _: Option<ByteRange>,
+            ) -> Result<(Vec<u8>, Option<String>)> {
+                Ok((Vec::new(), Some(format!("moved/{uri}"))))
+            }
+        }
+        let mut boxed: Box<dyn Fetch> = Box::new(Moved);
+        assert_eq!(
+            boxed.fetch_located("u", None).unwrap().1.as_deref(),
+            Some("moved/u")
+        );
     }
 
     #[test]

@@ -190,7 +190,14 @@ let demuxer = oxideav_hls::with_playlist_uri(uri, || {
 ```
 
 `with_playlist_uri` is harmless around the opening of any other
-format, so a caller can wrap every open. Without `set_default_fetch`
+format, so a caller can wrap every open. Where the opening code is not
+the caller's to wrap — a pipeline that opens its inputs on its own
+threads — a source driver can say it instead:
+`note_opened_uri(requested, located)` is used by the next playlist
+opened on the same thread, and `located` (where a redirect led) is
+what the playlist's relative URIs are resolved against. A `Fetch` that
+follows redirects says the same for the playlists the demuxer fetches
+itself, through `fetch_located`. Without `set_default_fetch`
 (and with the `source` feature) the drivers bundled in
 `oxideav-source` are used: a playlist on disk next to its segments
 plays with no further setup. `set_default_options` sets the

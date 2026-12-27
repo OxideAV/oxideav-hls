@@ -9,6 +9,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Redirected playlists: `Fetch::fetch_located` (provided; a fetcher
+  that follows redirects overrides it) says where a resource was found,
+  and the relative URIs of a playlist are resolved against that place
+  while a live playlist goes on being reloaded from the URI it was
+  asked for by.
+- `note_opened_uri(requested, located)`: a source driver, or an
+  application's wrapper around one, notes what it just opened on the
+  thread; the next playlist the container registry opens there takes
+  its URI from the note. For programs whose opening code cannot be
+  wrapped in `with_playlist_uri`, and for the redirect a driver
+  followed.
+
 - The playlist model of RFC 8216, with no I/O and (without the default
   features) no dependency: `Playlist::parse` reads a Multivariant
   Playlist (`EXT-X-STREAM-INF`, `EXT-X-MEDIA`,

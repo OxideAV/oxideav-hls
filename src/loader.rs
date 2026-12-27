@@ -20,6 +20,9 @@ use crate::playlist::ByteRange;
 /// A finished request: what came back and how long it took.
 pub(crate) struct Done {
     pub bytes: Result<Vec<u8>>,
+    /// Where the bytes were found, when the fetcher says it is not
+    /// the URI asked for.
+    pub location: Option<String>,
     pub elapsed: Duration,
 }
 
@@ -55,9 +58,13 @@ pub(crate) struct Loader {
 
 fn timed(fetch: &mut dyn Fetch, clock: &dyn Clock, uri: &str, range: Option<ByteRange>) -> Done {
     let began = clock.now();
-    let bytes = fetch.fetch(uri, range);
+    let (bytes, location) = match fetch.fetch_located(uri, range) {
+        Ok((bytes, location)) => (Ok(bytes), location),
+        Err(e) => (Err(e), None),
+    };
     Done {
         bytes,
+        location,
         elapsed: clock.now().saturating_sub(began),
     }
 }
@@ -192,6 +199,7 @@ impl Loader {
                 Some((uri, range)) => timed(&mut **fetch, &*self.clock, &uri, range),
                 None => Done {
                     bytes: Err(Error::other("HLS: unknown fetch request")),
+                    location: None,
                     elapsed: Duration::ZERO,
                 },
             },
@@ -215,6 +223,7 @@ impl Loader {
                 let Some((got, done)) = received else {
                     return Done {
                         bytes: Err(Error::other("HLS: the fetch thread is gone")),
+                        location: None,
                         elapsed: Duration::ZERO,
                     };
                 };
@@ -251,13 +260,19 @@ impl Loader {
         }
     }
 
-    /// Fetch now, ahead of anything waiting.
-    pub fn fetch_now(&mut self, uri: &str, range: Option<ByteRange>) -> Result<Vec<u8>> {
+    /// Fetch now, ahead of anything waiting: the bytes, and where
+    /// they were found when that is not `uri`.
+    pub fn fetch_now(
+        &mut self,
+        uri: &str,
+        range: Option<ByteRange>,
+    ) -> Result<(Vec<u8>, Option<String>)> {
         match &mut self.mode {
-            Mode::Inline { fetch, .. } => fetch.fetch(uri, range),
+            Mode::Inline { fetch, .. } => fetch.fetch_located(uri, range),
             Mode::Threaded { .. } => {
                 let id = self.start(uri.to_owned(), range);
-                self.wait(id).bytes
+                let done = self.wait(id);
+                done.bytes.map(|bytes| (bytes, done.location))
             }
         }
     }
@@ -301,7 +316,7 @@ mod tests {
         assert!(!l.run_one());
         assert_eq!(*log.lock().unwrap(), ["a", "c"]);
         assert!(l.wait(b).bytes.is_err(), "a cancelled request is unknown");
-        assert_eq!(l.fetch_now("d", None).unwrap(), b"d0");
+        assert_eq!(l.fetch_now("d", None).unwrap().0, b"d0");
     }
 
     #[test]
@@ -319,7 +334,10 @@ mod tests {
         assert_eq!(l.wait(a).bytes.unwrap(), b"a0");
         assert!(l.wait(bad).bytes.is_err());
         assert_eq!(l.buffered_bytes(), 0);
-        assert_eq!(l.fetch_now("e", Some(ByteRange::new(1, 7))).unwrap(), b"e7");
+        assert_eq!(
+            l.fetch_now("e", Some(ByteRange::new(1, 7))).unwrap().0,
+            b"e7"
+        );
         assert!(!l.has_waiting());
     }
 }

@@ -41,8 +41,10 @@ pub fn probe(p: &ProbeData) -> ProbeScore {
 
 /// Open a playlist the registry read. The URI of the playlist is the
 /// one [`with_playlist_uri`](crate::with_playlist_uri) announced on
-/// this thread (without it, only a playlist of absolute URIs can be
-/// read, and a live one cannot be reloaded); segments are fetched with
+/// this thread, or the one a source driver noted with
+/// [`note_opened_uri`](crate::note_opened_uri) (without either, only
+/// a playlist of absolute URIs can be read, and a live one cannot be
+/// reloaded); segments are fetched with
 /// the fetcher installed by
 /// [`set_default_fetch`](crate::set_default_fetch), else with the
 /// drivers bundled in `oxideav-source` (`source` feature). The
@@ -57,14 +59,14 @@ pub fn open(mut input: Box<dyn ReadSeek>, codecs: &dyn CodecResolver) -> Result<
     if text.len() as u64 > MAX_PLAYLIST_BYTES {
         return Err(Error::resource_exhausted("HLS: playlist larger than 8 MiB"));
     }
-    let uri = fetch::current_playlist_uri().unwrap_or_default();
+    let (uri, base) = fetch::playlist_location();
     let Some(fetcher) = fetch::default_fetch() else {
         return Err(Error::unsupported(
             "HLS: no fetcher installed (oxideav_hls::set_default_fetch) and the `source` feature is off",
         ));
     };
     let options = fetch::default_options();
-    let demuxer = HlsDemuxer::from_playlist_with_resolver(&text, &uri, fetcher, options, codecs)?;
+    let demuxer = HlsDemuxer::from_located_playlist(&text, &uri, &base, fetcher, options, codecs)?;
     Ok(Box::new(demuxer))
 }
 

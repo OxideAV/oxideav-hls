@@ -264,7 +264,12 @@ struct Local {
 
 /// One rendition being read: a Media Playlist and its parser.
 struct Track {
+    /// What the playlist is asked for by, the first time and at each
+    /// reload.
     uri: String,
+    /// Where it was last found (`uri`, unless a redirect was
+    /// followed): what its relative URIs are resolved against.
+    base: String,
     playlist: MediaPlaylist,
     /// Start of each segment (and the end of the last) from the start
     /// of `playlist`.
@@ -301,10 +306,11 @@ struct Track {
 }
 
 impl Track {
-    fn new(uri: String, playlist: MediaPlaylist, now: Duration) -> Self {
+    fn new(uri: String, base: String, playlist: MediaPlaylist, now: Duration) -> Self {
         let starts = playlist.start_times();
         Self {
             uri,
+            base,
             playlist,
             starts,
             window_start: Duration::ZERO,
@@ -340,6 +346,8 @@ impl Track {
 }
 
 struct Master {
+    /// Where the Multivariant Playlist was found: what the URIs of
+    /// its variants and renditions are resolved against.
     uri: String,
     playlist: MultivariantPlaylist,
     /// Variants that can be played and are laid out like the one
@@ -531,13 +539,14 @@ impl HlsDemuxer {
         codecs: &dyn CodecResolver,
     ) -> Res<Self> {
         let mut loader = Loader::new(Box::new(fetch), options.clock.clone(), options.threaded);
-        let text = loader
+        let (text, located) = loader
             .fetch_now(uri, None)
             .map_err(|error| HlsError::Fetch {
                 uri: uri.to_owned(),
                 error,
             })?;
-        Self::build(&text, uri, loader, options, codecs)
+        let base = located.as_deref().unwrap_or(uri);
+        Self::build(&text, uri, base, loader, options, codecs)
     }
 
     /// Open a playlist whose text is already at hand. `uri` is where
@@ -562,13 +571,29 @@ impl HlsDemuxer {
         options: HlsOptions,
         codecs: &dyn CodecResolver,
     ) -> Res<Self> {
-        let loader = Loader::new(Box::new(fetch), options.clock.clone(), options.threaded);
-        Self::build(text, uri, loader, options, codecs)
+        Self::from_located_playlist(text, uri, uri, Box::new(fetch), options, codecs)
+    }
+
+    /// A playlist whose text is at hand, asked for as `uri` and found
+    /// at `base` (the two differ after a redirect): `base` is what
+    /// its relative URIs are resolved against, `uri` what a live
+    /// playlist is reloaded from.
+    pub(crate) fn from_located_playlist(
+        text: &[u8],
+        uri: &str,
+        base: &str,
+        fetch: Box<dyn Fetch>,
+        options: HlsOptions,
+        codecs: &dyn CodecResolver,
+    ) -> Res<Self> {
+        let loader = Loader::new(fetch, options.clock.clone(), options.threaded);
+        Self::build(text, uri, base, loader, options, codecs)
     }
 
     fn build(
         text: &[u8],
         uri: &str,
+        base: &str,
         loader: Loader,
         options: HlsOptions,
         codecs: &dyn CodecResolver,
@@ -597,9 +622,10 @@ impl HlsDemuxer {
         match parsed {
             Playlist::Media(media) => {
                 let now = this.loader.clock().now();
-                this.tracks.push(Track::new(uri.to_owned(), media, now));
+                this.tracks
+                    .push(Track::new(uri.to_owned(), base.to_owned(), media, now));
             }
-            Playlist::Multivariant(mv) => this.open_multivariant(uri, mv)?,
+            Playlist::Multivariant(mv) => this.open_multivariant(base, mv)?,
         }
         for t in 0..this.tracks.len() {
             this.place_at_start(t);
@@ -628,16 +654,17 @@ impl HlsDemuxer {
         }
     }
 
-    fn fetch_media_playlist(&mut self, uri: &str) -> Res<MediaPlaylist> {
-        let text = self
-            .loader
-            .fetch_now(uri, None)
-            .map_err(|error| HlsError::Fetch {
-                uri: uri.to_owned(),
-                error,
-            })?;
+    /// The Media Playlist at `uri`, and where it was found.
+    fn fetch_media_playlist(&mut self, uri: &str) -> Res<(MediaPlaylist, String)> {
+        let (text, located) =
+            self.loader
+                .fetch_now(uri, None)
+                .map_err(|error| HlsError::Fetch {
+                    uri: uri.to_owned(),
+                    error,
+                })?;
         match Playlist::parse_with(&text, &self.options.parse) {
-            Ok(Playlist::Media(m)) => Ok(m),
+            Ok(Playlist::Media(m)) => Ok((m, located.unwrap_or_else(|| uri.to_owned()))),
             Ok(Playlist::Multivariant(_)) => Err(HlsError::InvalidPlaylist(
                 "a Multivariant Playlist where a Media Playlist is expected",
             )),
@@ -690,15 +717,15 @@ impl HlsDemuxer {
             })
             .collect();
 
-        let media = self.fetch_media_playlist(&variant_uri)?;
+        let (media, base) = self.fetch_media_playlist(&variant_uri)?;
         let now = self.loader.clock().now();
-        let mut main = Track::new(variant_uri, media, now);
+        let mut main = Track::new(variant_uri, base, media, now);
         main.drop_audio = separate;
         self.tracks.push(main);
         if let Some(audio_uri) = audio_uri {
-            let media = self.fetch_media_playlist(&audio_uri)?;
+            let (media, base) = self.fetch_media_playlist(&audio_uri)?;
             let now = self.loader.clock().now();
-            let mut audio = Track::new(audio_uri, media, now);
+            let mut audio = Track::new(audio_uri, base, media, now);
             audio.audio_only = true;
             self.tracks.push(audio);
         }
@@ -787,7 +814,7 @@ impl HlsDemuxer {
             return false;
         };
         let start = track.window_start.saturating_add(track.starts[track.next]);
-        let base = track.uri.as_str();
+        let base = track.base.as_str();
         let discontinuity = seg.discontinuity || std::mem::take(&mut track.break_before_next);
 
         let mut init: Option<InitRequest> = None;
@@ -913,7 +940,7 @@ impl HlsDemuxer {
     /// Point track `t` at another Media Playlist of the same
     /// presentation, from the track's next segment boundary on.
     fn retarget(&mut self, t: usize, uri: &str) -> Res<()> {
-        let new = self.fetch_media_playlist(uri)?;
+        let (new, base) = self.fetch_media_playlist(uri)?;
         let now = self.loader.clock().now();
         let track = &mut self.tracks[t];
         let position = track
@@ -949,6 +976,7 @@ impl HlsDemuxer {
             (index, track.window_start)
         };
         track.uri = uri.to_owned();
+        track.base = base;
         track.playlist = new;
         track.starts = starts;
         track.window_start = window_start;
@@ -984,8 +1012,8 @@ impl HlsDemuxer {
         }
         let began = clock.now();
         let uri = track.uri.clone();
-        let new = match self.fetch_media_playlist(&uri) {
-            Ok(new) => new,
+        let (new, base) = match self.fetch_media_playlist(&uri) {
+            Ok(loaded) => loaded,
             Err(e) => {
                 // A load that failed is a load all the same: the next
                 // one waits its turn instead of following at once.
@@ -997,6 +1025,8 @@ impl HlsDemuxer {
         };
         self.stats.reloads += 1;
         let track = &mut self.tracks[t];
+        // A temporary redirect may lead elsewhere each time.
+        track.base = base;
         track.loaded_at = began;
         track.changed = new != track.playlist;
         if !track.changed {
@@ -1054,7 +1084,7 @@ impl HlsDemuxer {
         if let Some((_, k)) = self.keys.iter().find(|(u, _)| u == uri) {
             return Ok(*k);
         }
-        let bytes = self
+        let (bytes, _) = self
             .loader
             .fetch_now(uri, None)
             .map_err(|error| HlsError::Fetch {
