@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.2](https://github.com/OxideAV/oxideav-hls/compare/v0.0.1...v0.0.2) - 2026-12-27
+
+### Other
+
+- Playlists that were redirected; a source driver can name the playlist it opened
+
 ### Added
 
 - Redirected playlists: `Fetch::fetch_located` (provided; a fetcher
