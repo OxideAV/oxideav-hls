@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.3](https://github.com/OxideAV/oxideav-hls/compare/v0.0.2...v0.0.3) - 2026-12-28
+
+### Other
+
+- 0.0.6 up to the 0.1 line
+- Take oxideav-mpegts from 0.0.6 on (the first on oxideav-core 0.3)
+- Require oxideav-core 0.3
+- Playlists named by a Windows path; fixtures checked out byte for byte
+
 ### Fixed
 
 - A playlist named by a Windows path (`C:\dir\a.m3u8`,
