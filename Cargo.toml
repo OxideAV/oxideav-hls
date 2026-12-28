@@ -34,7 +34,7 @@ fuzz = []
 [dependencies]
 oxideav-core = { version = "0.3", optional = true }
 oxideav-mp4 = { version = "0.1", optional = true }
-oxideav-mpegts = { version = ">=0.0.6, <0.1", optional = true }
+oxideav-mpegts = { version = ">=0.0.6, <0.2", optional = true }
 oxideav-source = { version = ">=0.1.6, <0.3", optional = true }
 # AES-128 in CBC mode for `METHOD=AES-128` segments (RFC 8216 §4.3.2.4).
 # Cipher primitives only.
