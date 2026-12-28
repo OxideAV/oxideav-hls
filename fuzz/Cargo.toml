@@ -14,7 +14,7 @@ cargo-fuzz = true
 # its file drivers stay off: the harness fetches from memory only.
 [dependencies]
 libfuzzer-sys = "0.4"
-oxideav-core = "0.1"
+oxideav-core = "0.3"
 
 [dependencies.oxideav-hls]
 path = ".."
