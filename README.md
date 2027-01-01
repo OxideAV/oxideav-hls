@@ -120,6 +120,13 @@ while let Some(packet) = hls.read_packet()? {
   AC-3 and E-AC-3 frames behind the ID3 tag that times them); whole
   resources or byte ranges of one file. The format is told from the
   bytes, not from the name.
+- WebVTT Media Playlists (§3.5) yield one `webvtt` packet per cue on
+  the 90 kHz clock. Headers may travel in the segment or in `EXT-X-MAP`.
+  The reader applies `X-TIMESTAMP-MAP`, handles timestamp wrap and
+  suppresses repeats of a cue spanning consecutive segments. A seek
+  through such a cue brings it back with its original start and end.
+  Cue settings and text travel in the packet. File-level styles and
+  regions do not.
 - **One time line**: the timestamps are the segments' own, so a
   playlist without discontinuities gives exactly the packets of its
   segments joined end to end. A separate audio rendition is

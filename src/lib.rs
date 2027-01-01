@@ -45,7 +45,7 @@
 //! With the `registry` feature (on by default): `HlsDemuxer` reads
 //! one video and one audio rendition as packets on one time line —
 //! fragmented MP4 through `oxideav-mp4`, MPEG-2 transport streams
-//! through `oxideav-mpegts`, packed audio — fetching each segment
+//! through `oxideav-mpegts`, packed audio and WebVTT — fetching each segment
 //! through a `Fetch` the caller gives: a closure, or a
 //! `SourceRegistry` (`RegistryFetch`). It seeks by time, decrypts
 //! `AES-128` segments, follows discontinuities and reloads live
@@ -91,6 +91,8 @@ mod playlist;
 pub mod registry;
 pub mod select;
 pub mod uri;
+#[cfg(feature = "registry")]
+mod webvtt;
 mod write;
 
 #[cfg(feature = "registry")]

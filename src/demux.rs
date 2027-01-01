@@ -23,7 +23,7 @@ use crate::playlist::{
     RenditionType, Variant,
 };
 use crate::select::{self, ThroughputEstimator, VariantSelector};
-use crate::uri;
+use crate::{uri, webvtt};
 
 const MICROS: TimeBase = TimeBase::new(1, 1_000_000);
 /// One wrap of a 33-bit MPEG-2 timestamp, in 90 kHz ticks.
@@ -244,6 +244,7 @@ enum Parser {
     },
     /// Packed audio: a segment is split into its frames at once.
     Packed,
+    WebVtt(webvtt::Reader),
 }
 
 /// The segment being read.
@@ -370,8 +371,8 @@ struct Output {
 /// Given a playlist URI and a [`Fetch`], it reads the playlist (and,
 /// for a Multivariant Playlist, picks a variant and an audio
 /// rendition), then fetches each Media Segment as it is needed:
-/// fragmented MP4 after its `EXT-X-MAP`, MPEG-2 transport stream, or
-/// packed audio.
+/// fragmented MP4 after its `EXT-X-MAP`, MPEG-2 transport stream,
+/// packed audio, or WebVTT.
 /// `AES-128` segments are decrypted. A live playlist is reloaded on
 /// the schedule of RFC 8216 §6.3.4.
 ///
@@ -504,11 +505,7 @@ fn sniff(bytes: &[u8]) -> Res<Format> {
         return Ok(Format::Packed);
     }
     Err(HlsError::UnsupportedSegment(
-        if bytes.starts_with(b"WEBVTT") || bytes.starts_with(b"\xEF\xBB\xBFWEBVTT") {
-            "WebVTT (RFC 8216 section 3.5) is not read"
-        } else {
-            "not fragmented MP4, an MPEG-2 transport stream or packed audio"
-        },
+        "not fragmented MP4, an MPEG-2 transport stream, packed audio or WebVTT",
     ))
 }
 
@@ -1141,9 +1138,51 @@ impl HlsDemuxer {
             disc: queued.disc,
             offset: None,
         });
-        self.feed(t, queued.discontinuity, request.offset, init, bytes, codecs)?;
+        let continuing = init.is_none() && matches!(self.tracks[t].parser, Parser::WebVtt(_));
+        if webvtt::signature(init.as_deref().unwrap_or(&bytes)) || continuing {
+            self.feed_webvtt(
+                t,
+                queued.discontinuity,
+                init.as_deref(),
+                queued.init_key.is_some(),
+                &bytes,
+            )?;
+        } else {
+            self.feed(t, queued.discontinuity, request.offset, init, bytes, codecs)?;
+        }
         self.tracks[t].parser_init = queued.init_key;
         Ok(true)
+    }
+
+    fn feed_webvtt(
+        &mut self,
+        t: usize,
+        discontinuity: bool,
+        init: Option<&[u8]>,
+        has_map: bool,
+        bytes: &[u8],
+    ) -> Res<()> {
+        let expected = self.expected_ts(t);
+        if !matches!(self.tracks[t].parser, Parser::WebVtt(_)) {
+            self.tracks[t].parser = Parser::WebVtt(webvtt::Reader::default());
+            self.map_streams(t, &[webvtt::stream()]);
+        }
+        let Parser::WebVtt(reader) = &mut self.tracks[t].parser else {
+            unreachable!()
+        };
+        let (zero, packets) = reader.read(init, has_map, bytes, expected, discontinuity)?;
+        // A standalone subtitle playlist can begin with silence. Anchor
+        // the clock to local zero, never the time of the first cue.
+        if self.origin.is_none() {
+            self.origin = Some(to_micros(zero, packed::TIME_BASE));
+            if let Some(cur) = self.tracks[t].current.as_ref() {
+                self.offsets.push_back((cur.disc, 0));
+            }
+        }
+        for packet in packets {
+            self.emit(t, packet);
+        }
+        Ok(())
     }
 
     fn feed(
@@ -1483,7 +1522,13 @@ impl HlsDemuxer {
 
     /// Work on track `t` until it has a packet ready or is at its end.
     fn fill(&mut self, t: usize, codecs: Option<&dyn CodecResolver>) -> Res<()> {
-        while self.tracks[t].pending.is_empty() && self.step(t, codecs)? {}
+        while self.tracks[t].pending.is_empty() && self.step(t, codecs)? {
+            // At open the header already declares the stream. A sparse
+            // playlist can have many empty segments, including a live tail.
+            if codecs.is_some() && matches!(self.tracks[t].parser, Parser::WebVtt(_)) {
+                break;
+            }
+        }
         Ok(())
     }
 
@@ -1555,7 +1600,7 @@ impl HlsDemuxer {
             match &mut track.parser {
                 Parser::Fmp4(d) => d.flush(),
                 Parser::Ts { segment, .. } => *segment = None,
-                Parser::None | Parser::Packed => {}
+                Parser::None | Parser::Packed | Parser::WebVtt(_) => {}
             }
             // The flush kept the parser's initialization section; one
             // that was only scheduled went with the queue.
