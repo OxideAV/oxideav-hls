@@ -128,12 +128,15 @@ pub fn codec(entry: &str) -> Codec<'_> {
 
 /// Split a `CODECS` value into its entries.
 pub fn parse_codecs(codecs: &str) -> Vec<Codec<'_>> {
+    entries(codecs).collect()
+}
+
+pub(crate) fn entries(codecs: &str) -> impl Iterator<Item = Codec<'_>> {
     codecs
         .split(',')
         .map(|e| e.trim_matches([' ', '\t']))
         .filter(|e| !e.is_empty())
         .map(codec)
-        .collect()
 }
 
 #[cfg(test)]

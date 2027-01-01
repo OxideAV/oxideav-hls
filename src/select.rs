@@ -137,7 +137,7 @@ pub fn is_playable(variant: &Variant, can_decode: &dyn Fn(&str) -> bool) -> bool
     if matches!(variant.video_range, Some(VideoRange::Other(_))) {
         return false;
     }
-    variant.codecs().iter().all(|c| match c.kind {
+    crate::codecs::entries(variant.codecs.as_deref().unwrap_or_default()).all(|c| match c.kind {
         CodecKind::Subtitle => true,
         _ => c.id.is_some_and(can_decode),
     })
@@ -148,12 +148,18 @@ pub fn is_playable(variant: &Variant, can_decode: &dyn Fn(&str) -> bool) -> bool
 /// `RESOLUTION`. A variant without `CODECS` is not known to be
 /// audio-only.
 pub fn is_audio_only(variant: &Variant) -> bool {
-    let codecs = variant.codecs();
-    variant.resolution.is_none()
-        && codecs.iter().any(|c| c.kind == CodecKind::Audio)
-        && !codecs
-            .iter()
-            .any(|c| matches!(c.kind, CodecKind::Video | CodecKind::Unknown))
+    if variant.resolution.is_some() {
+        return false;
+    }
+    let mut audio = false;
+    for codec in crate::codecs::entries(variant.codecs.as_deref().unwrap_or_default()) {
+        match codec.kind {
+            CodecKind::Audio => audio = true,
+            CodecKind::Video | CodecKind::Unknown => return false,
+            CodecKind::Subtitle => {}
+        }
+    }
+    audio
 }
 
 /// Indices of the variants of `playlist` that are
@@ -332,62 +338,51 @@ impl VariantSelector {
         {
             return Some(m);
         }
-        // The caps apply only while something is left under them.
-        let mut pool: Vec<usize> = candidates.iter().copied().filter(valid).collect();
-        if !self.allow_audio_only {
-            let has_video = |i: &usize| !is_audio_only(&variants[*i]);
-            if pool.iter().any(has_video) {
-                pool.retain(has_video);
-            }
-        }
-        if let Some(cap) = self.max_resolution {
-            let fits = |i: &usize| {
-                variants[*i]
-                    .resolution
-                    .is_none_or(|r| r.width <= cap.width && r.height <= cap.height)
-            };
-            if pool.iter().any(fits) {
-                pool.retain(fits);
-            }
-        }
-        if let Some(cap) = self.max_bandwidth {
-            let fits = |i: &usize| variants[*i].bandwidth <= cap;
-            if pool.iter().any(fits) {
-                pool.retain(fits);
-            }
-        }
-        // Ascending bandwidth; playlist order breaks ties (§4.3.4.2
-        // gives the first of equals precedence).
-        pool.sort_by_key(|&i| (variants[i].bandwidth, i));
-        let lowest = *pool.first()?;
-        let highest = *pool.last()?;
-
-        let throughput = match (throughput, self.start) {
-            (Some(t), _) => t,
-            (None, StartAt::Bandwidth(b)) => b,
-            (None, StartAt::Highest) => return Some(highest),
-            (None, StartAt::Lowest) => return Some(lowest),
+        // Prefer video, then a fitting resolution, then a fitting rate.
+        // Each preference is soft. If every surviving candidate exceeds
+        // a cap that flag is the same for all of them and drops out.
+        let rank = |v: &Variant| {
+            (
+                !self.allow_audio_only && is_audio_only(v),
+                self.max_resolution
+                    .zip(v.resolution)
+                    .is_some_and(|(cap, r)| r.width > cap.width || r.height > cap.height),
+                self.max_bandwidth.is_some_and(|cap| v.bandwidth > cap),
+            )
         };
-        let budget = throughput as f64 * self.safety.clamp(0.0, 1.0);
-        let current_bandwidth = current
-            .filter(|c| pool.contains(c))
-            .map(|c| variants[c].bandwidth);
+        let playing = current
+            .filter(|i| valid(i) && candidates.contains(i))
+            .map(|i| {
+                let v = &variants[i];
+                (rank(v), v.bandwidth)
+            });
+        let budget = match (throughput, self.start) {
+            (Some(t), _) | (None, StartAt::Bandwidth(t)) => {
+                Some(t as f64 * self.safety.clamp(0.0, 1.0))
+            }
+            _ => None,
+        };
         let headroom = self.up_headroom.max(1.0);
-        let fits = |i: usize| {
-            let bandwidth = variants[i].bandwidth;
-            let needed = match current_bandwidth {
-                Some(cur) if bandwidth > cur => bandwidth as f64 * headroom,
-                _ => bandwidth as f64,
+        candidates.iter().copied().filter(valid).min_by_key(|&i| {
+            let v = &variants[i];
+            let preference = rank(v);
+            let rate = v.bandwidth;
+            // Apply hysteresis only within the eligible class. If the
+            // current variant has been capped out it cannot hold us back.
+            let going_up = playing.is_some_and(|(class, cur)| preference == class && rate > cur);
+            let fits = match budget {
+                Some(b) => rate as f64 * if going_up { headroom } else { 1.0 } <= b,
+                None => self.start == StartAt::Highest,
             };
-            needed <= budget
-        };
-        Some(
-            pool.iter()
-                .rev()
-                .copied()
-                .find(|&i| fits(i))
-                .unwrap_or(lowest),
-        )
+            // Highest affordable rate, otherwise lowest. Earlier playlist
+            // entries win equal rates regardless of the candidate order.
+            (
+                preference,
+                !fits,
+                if fits { u64::MAX - rate } else { rate },
+                i,
+            )
+        })
     }
 }
 
@@ -396,8 +391,13 @@ impl VariantSelector {
 /// primary subtag (`en` and `en-US`).
 fn language_matches(have: &str, want: &str) -> (bool, bool) {
     let exact = have.eq_ignore_ascii_case(want);
-    let primary = |s: &str| s.split('-').next().unwrap_or(s).to_ascii_lowercase();
-    (exact, exact || primary(have) == primary(want))
+    fn primary(s: &str) -> &str {
+        s.split('-').next().unwrap_or_default()
+    }
+    (
+        exact,
+        exact || primary(have).eq_ignore_ascii_case(primary(want)),
+    )
 }
 
 /// Pick one rendition of a group for a list of preferred languages,
@@ -428,33 +428,21 @@ pub fn choose_rendition<'a>(
     candidates: impl IntoIterator<Item = &'a Rendition>,
     languages: &[&str],
 ) -> Option<&'a Rendition> {
-    let all: Vec<&'a Rendition> = candidates.into_iter().collect();
-    // Lower is better: DEFAULT, then AUTOSELECT, then order.
-    let rank = |r: &Rendition| (!r.default, !r.autoselect);
-    for want in languages {
-        let mut best: Option<(&'a Rendition, (bool, bool, bool))> = None;
-        for r in &all {
-            let Some(lang) = r.language.as_deref() else {
-                continue;
-            };
-            let (exact, loose) = language_matches(lang, want);
-            if !loose {
-                continue;
-            }
-            let (d, a) = rank(r);
-            let key = (!exact, d, a);
-            if best.is_none_or(|(_, k)| key < k) {
-                best = Some((r, key));
-            }
-        }
-        if let Some((r, _)) = best {
-            return Some(r);
-        }
-    }
-    all.iter()
-        .copied()
-        .min_by_key(|r| rank(r))
-        .or(all.first().copied())
+    candidates.into_iter().min_by_key(|r| {
+        // An exact tag wins within a preference. A primary match for
+        // the first language still outranks an exact second choice.
+        let preference = r.language.as_deref().and_then(|lang| {
+            languages.iter().enumerate().find_map(|(i, want)| {
+                let (exact, loose) = language_matches(lang, want);
+                loose.then_some((i, !exact))
+            })
+        });
+        (
+            preference.unwrap_or((languages.len(), false)),
+            !r.default,
+            !r.autoselect,
+        )
+    })
 }
 
 #[cfg(test)]
@@ -524,6 +512,44 @@ mod tests {
         assert_eq!(sel.choose(&mv, &[1, 2], Some(u64::MAX), None), Some(2));
         assert_eq!(sel.choose(&mv, &[], Some(1), None), None);
         assert_eq!(sel.choose(&mv, &[7], Some(1), None), None);
+    }
+
+    #[test]
+    fn equal_bandwidth_uses_playlist_order_for_every_start_and_budget() {
+        let mv = ladder(&[1000, 1000, 500, 500]);
+        let sel = VariantSelector::new();
+        let all = [3, 99, 1, 0, 2];
+        assert_eq!(sel.choose(&mv, &all, None, None), Some(0));
+        assert_eq!(sel.choose(&mv, &all, Some(2000), Some(1)), Some(0));
+        assert_eq!(sel.choose(&mv, &all, Some(900), Some(1)), Some(2));
+        assert_eq!(sel.choose(&mv, &all, Some(0), None), Some(2));
+        assert_eq!(
+            sel.clone()
+                .with_start(StartAt::Lowest)
+                .choose(&mv, &all, None, None),
+            Some(2)
+        );
+        assert_eq!(
+            sel.with_manual(Some(1)).choose(&mv, &all, None, None),
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn filtered_current_variant_cannot_apply_upward_headroom() {
+        let mut mv = ladder(&[100, 500, 1000]);
+        mv.variants[0].resolution = Some(Resolution::new(1920, 1080));
+        mv.variants[1].resolution = Some(Resolution::new(640, 360));
+        mv.variants[2].resolution = Some(Resolution::new(640, 360));
+        let sel = VariantSelector::new().with_max_resolution(Some(Resolution::new(640, 360)));
+        assert_eq!(sel.choose(&mv, &[0, 1, 2], Some(1250), Some(0)), Some(2));
+        assert_eq!(sel.choose(&mv, &[0, 1, 2], Some(1250), Some(1)), Some(1));
+        // A cap only the excluded high-resolution variant fits has no effect.
+        assert_eq!(
+            sel.with_max_bandwidth(Some(200))
+                .choose(&mv, &[0, 1, 2], None, None),
+            Some(2)
+        );
     }
 
     #[test]
