@@ -52,6 +52,10 @@ pub struct HlsOptions {
     pub decodable: Option<Vec<String>>,
     /// Preferred audio languages (RFC 5646 tags), most wanted first.
     pub languages: Vec<String>,
+    /// Request a separate WebVTT subtitle rendition. `None` (default)
+    /// fetches no subtitle playlist. An empty list uses the group's
+    /// default, otherwise languages are considered in preference order.
+    pub subtitle_languages: Option<Vec<String>>,
     /// Follow the measured throughput: move to another variant at a
     /// segment boundary when the selector says so. Off by default —
     /// a new variant brings new stream parameters, which a consumer
@@ -92,6 +96,7 @@ impl Default for HlsOptions {
             selector: VariantSelector::new(),
             decodable: None,
             languages: Vec::new(),
+            subtitle_languages: None,
             adaptive: false,
             read_ahead_segments: 1,
             max_read_ahead_bytes: 64 << 20,
@@ -111,6 +116,7 @@ impl std::fmt::Debug for HlsOptions {
             .field("selector", &self.selector)
             .field("decodable", &self.decodable)
             .field("languages", &self.languages)
+            .field("subtitle_languages", &self.subtitle_languages)
             .field("adaptive", &self.adaptive)
             .field("read_ahead_segments", &self.read_ahead_segments)
             .field("max_read_ahead_bytes", &self.max_read_ahead_bytes)
@@ -141,6 +147,7 @@ option_setters! {
     with_selector => selector: VariantSelector,
     with_decodable => decodable: Option<Vec<String>>,
     with_languages => languages: Vec<String>,
+    with_subtitle_languages => subtitle_languages: Option<Vec<String>>,
     with_adaptive => adaptive: bool,
     with_read_ahead_segments => read_ahead_segments: usize,
     with_max_read_ahead_bytes => max_read_ahead_bytes: usize,
@@ -297,6 +304,8 @@ struct Track {
     finished: bool,
     /// Hand out audio streams only (a separate audio rendition).
     audio_only: bool,
+    /// A sparse WebVTT track, after the main and optional audio tracks.
+    subtitles: Option<Rendition>,
     /// Hand out no audio (it comes from a separate rendition).
     drop_audio: bool,
     /// Clock time the playlist was last (re)loaded, and whether that
@@ -327,6 +336,7 @@ impl Track {
             break_before_next: false,
             finished: false,
             audio_only: false,
+            subtitles: None,
             drop_audio: false,
             loaded_at: now,
             changed: true,
@@ -366,7 +376,7 @@ struct Output {
 }
 
 /// A demuxer over an HLS presentation: the packets of one video
-/// rendition and one audio rendition on one time line.
+/// rendition, one audio rendition and optional WebVTT subtitles on one time line.
 ///
 /// Given a playlist URI and a [`Fetch`], it reads the playlist (and,
 /// for a Multivariant Playlist, picks a variant and an audio
@@ -626,8 +636,15 @@ impl HlsDemuxer {
         }
         for t in 0..this.tracks.len() {
             this.place_at_start(t);
-            // Read up to the first packet, so the streams are known.
-            this.fill(t, Some(codecs))?;
+            // A separate subtitle playlist can have long silent stretches.
+            // Announce it now and read its segments on the media clock.
+            if let Some(subtitles) = &this.tracks[t].subtitles {
+                let mut stream = webvtt::stream();
+                stream.params.language.clone_from(&subtitles.language);
+                this.map_streams(t, &[stream]);
+            } else {
+                this.fill(t, Some(codecs))?;
+            }
         }
         if this.streams.is_empty() {
             return Err(HlsError::InvalidPlaylist(
@@ -701,16 +718,27 @@ impl HlsDemuxer {
         let variant = &mv.variants[current];
         let variant_uri = resolve(uri, &variant.uri)?;
         let audio_uri = self.audio_rendition_uri(uri, &mv, variant);
-        // Only variants with their audio in the same place can be
-        // moved to without the set of streams changing.
+        let languages = self
+            .options
+            .subtitle_languages
+            .as_ref()
+            .map(|langs| langs.iter().map(String::as_str).collect::<Vec<_>>());
+        let choose_subtitles = |i: usize| {
+            let v = &mv.variants[i];
+            let langs = languages.as_deref()?;
+            select::choose_rendition(mv.subtitle_renditions(v).filter(|r| r.uri.is_some()), langs)
+        };
+        let subtitles = choose_subtitles(current);
+        // Switching keeps the same stream indices and the selected
+        // subtitle track. A variant with another group cannot carry it.
         let separate = audio_uri.is_some();
         let switchable = playable
             .iter()
             .copied()
             .filter(|&i| {
-                self.audio_rendition_uri(uri, &mv, &mv.variants[i])
-                    .is_some()
-                    == separate
+                let v = &mv.variants[i];
+                self.audio_rendition_uri(uri, &mv, v).is_some() == separate
+                    && choose_subtitles(i) == subtitles
             })
             .collect();
 
@@ -725,6 +753,15 @@ impl HlsDemuxer {
             let mut audio = Track::new(audio_uri, base, media, now);
             audio.audio_only = true;
             self.tracks.push(audio);
+        }
+        if let Some(rendition) = subtitles
+            && let Some(reference) = rendition.uri.as_deref()
+        {
+            let uri = resolve(uri, reference)?;
+            let (media, base) = self.fetch_media_playlist(&uri)?;
+            let mut text = Track::new(uri, base, media, self.loader.clock().now());
+            text.subtitles = Some(rendition.clone());
+            self.tracks.push(text);
         }
         self.master = Some(Master {
             uri: uri.to_owned(),
@@ -802,7 +839,9 @@ impl HlsDemuxer {
     fn schedule(&mut self, t: usize) -> bool {
         if t == 0 {
             self.maybe_switch_variant();
-        } else if let Some(uri) = self.pending_audio.take() {
+        } else if self.tracks[t].audio_only
+            && let Some(uri) = self.pending_audio.take()
+        {
             // Failing to move leaves the rendition being played.
             let _ = self.retarget(t, &uri);
         }
@@ -1002,7 +1041,7 @@ impl HlsDemuxer {
         let due = track.loaded_at.saturating_add(interval);
         let now = clock.now();
         if now < due {
-            if !self.options.block_on_live {
+            if !self.options.block_on_live || track.subtitles.is_some() {
                 return Err(HlsError::WouldBlock(due - now));
             }
             clock.sleep(due - now);
@@ -1147,6 +1186,10 @@ impl HlsDemuxer {
                 queued.init_key.is_some(),
                 &bytes,
             )?;
+        } else if self.tracks[t].subtitles.is_some() {
+            return Err(HlsError::UnsupportedSegment(
+                "subtitle rendition requires WebVTT segments",
+            ));
         } else {
             self.feed(t, queued.discontinuity, request.offset, init, bytes, codecs)?;
         }
@@ -1165,7 +1208,9 @@ impl HlsDemuxer {
         let expected = self.expected_ts(t);
         if !matches!(self.tracks[t].parser, Parser::WebVtt(_)) {
             self.tracks[t].parser = Parser::WebVtt(webvtt::Reader::default());
-            self.map_streams(t, &[webvtt::stream()]);
+            if self.tracks[t].subtitles.is_none() {
+                self.map_streams(t, &[webvtt::stream()]);
+            }
         }
         let Parser::WebVtt(reader) = &mut self.tracks[t].parser else {
             unreachable!()
@@ -1532,6 +1577,34 @@ impl HlsDemuxer {
         Ok(())
     }
 
+    /// Look no further ahead than the next audio/video packet. Walking
+    /// to the next cue through a long silent interval would download a
+    /// whole VOD at startup or stall the main track at a live edge.
+    fn fill_subtitles(&mut self, t: usize, through: Option<i64>) -> Res<()> {
+        let origin = self.origin.unwrap_or(0);
+        loop {
+            let track = &self.tracks[t];
+            if !track.pending.is_empty() || track.finished {
+                return Ok(());
+            }
+            let start = track.queue.front().map_or_else(
+                || track.window_start.saturating_add(track.starts[track.next]),
+                |q| q.start,
+            );
+            let at_end = track.queue.is_empty() && track.next >= track.playlist.segments.len();
+            if through.is_some_and(|time| origin.saturating_add(micros_of(start)) > time)
+                || (through.is_none() && at_end && track.playlist.is_live())
+            {
+                return Ok(());
+            }
+            match self.step(t, None) {
+                Ok(false) | Err(HlsError::WouldBlock(_)) => return Ok(()),
+                Err(e) => return Err(e),
+                Ok(true) => {}
+            }
+        }
+    }
+
     fn next(&mut self) -> Res<Option<Packet>> {
         let from = if self.tracks.len() == 1 {
             // Nothing to interleave with.
@@ -1540,7 +1613,11 @@ impl HlsDemuxer {
         } else {
             let mut best: Option<(usize, i64)> = None;
             for t in 0..self.tracks.len() {
-                self.fill(t, None)?;
+                if self.tracks[t].subtitles.is_some() {
+                    self.fill_subtitles(t, best.map(|(_, time)| time))?;
+                } else {
+                    self.fill(t, None)?;
+                }
                 let track = &mut self.tracks[t];
                 if let Some(p) = track.pending.front() {
                     // A packet without a time goes out at once.
@@ -1685,7 +1762,7 @@ impl HlsDemuxer {
 
     /// The variants [`set_variant`](Self::set_variant) and adaptive
     /// switching can move between: the playable ones that carry their
-    /// audio the way the first one did.
+    /// audio the way the first one did and retain the selected subtitles.
     pub fn switchable_variants(&self) -> &[usize] {
         self.master.as_ref().map_or(&[], |m| &m.switchable)
     }
@@ -1718,14 +1795,17 @@ impl HlsDemuxer {
     /// The Media Playlist of the separate audio rendition, if one is
     /// played.
     pub fn audio_playlist(&self) -> Option<&MediaPlaylist> {
-        self.tracks.get(1).map(|t| &t.playlist)
+        self.tracks
+            .get(1)
+            .filter(|t| t.audio_only)
+            .map(|t| &t.playlist)
     }
 
     /// The `EXT-X-MEDIA` record of the separate audio rendition being
     /// played, if any.
     pub fn audio_rendition(&self) -> Option<&Rendition> {
         let master = self.master.as_ref()?;
-        let track = self.tracks.get(1)?;
+        let track = self.tracks.get(1).filter(|t| t.audio_only)?;
         master.playlist.renditions.iter().find(|r| {
             r.media_type == RenditionType::Audio
                 && r.uri
@@ -1734,6 +1814,19 @@ impl HlsDemuxer {
                     .as_deref()
                     == Some(track.uri.as_str())
         })
+    }
+
+    /// The selected `EXT-X-MEDIA:TYPE=SUBTITLES` record, if requested
+    /// and available for the selected variant.
+    pub fn subtitle_rendition(&self) -> Option<&Rendition> {
+        self.tracks.last()?.subtitles.as_ref()
+    }
+
+    /// The selected subtitle rendition's current Media Playlist.
+    pub fn subtitle_playlist(&self) -> Option<&MediaPlaylist> {
+        let track = self.tracks.last()?;
+        track.subtitles.as_ref()?;
+        Some(&track.playlist)
     }
 
     /// `true` while the presentation can still grow (its playlist is

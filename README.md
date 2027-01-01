@@ -160,9 +160,26 @@ while let Some(packet) = hls.read_packet()? {
   decrypted or parsed is one `HlsError`, and the next read goes on
   with the segment after it.
 
-Not read: WebVTT subtitle renditions, `SAMPLE-AES`, and AES-128
-byte-range segments of I-frame playlists. Each is reported as what it
-is.
+By default a Multivariant Playlist opens video and audio only. To add
+one WebVTT subtitle rendition, use the same language selection as audio.
+
+```rust
+use oxideav_hls::HlsOptions;
+
+let options = HlsOptions::new()
+    .with_subtitle_languages(Some(vec!["fr-CA".into(), "en".into()]));
+```
+
+An empty preference list selects the default rendition. If the selected
+variant has no subtitle group, playback continues without subtitles.
+Use `subtitle_rendition()` and `subtitle_playlist()` to inspect the
+selection. Variant switches stay within the selected subtitle group.
+Empty subtitle segments are read as the media clock advances, so a gap
+in the captions does not hold up the picture.
+
+The demuxer reports unsupported formats for fragmented MP4 subtitle
+renditions, `SAMPLE-AES` and AES-128 byte-range segments of I-frame
+playlists.
 
 ### Through the registries
 
