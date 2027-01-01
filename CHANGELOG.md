@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.4](https://github.com/OxideAV/oxideav-hls/compare/v0.0.3...v0.0.4) - 2027-01-01
+
+### Added
+
+- interleave an optional WebVTT rendition on the HLS media clock
+- demux HLS WebVTT segments with initialization maps and clock rollover
+
+### Other
+
+- choose HLS variants in linear time with playlist-order tie breaks
+
 ## [0.0.3](https://github.com/OxideAV/oxideav-hls/compare/v0.0.2...v0.0.3) - 2026-12-28
 
 ### Other
