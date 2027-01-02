@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.5](https://github.com/OxideAV/oxideav-hls/compare/v0.0.4...v0.0.5) - 2027-01-02
+
+### Fixed
+
+- bound threaded segment prefetch and cancel stale downloads on seek
+
 ## [0.0.4](https://github.com/OxideAV/oxideav-hls/compare/v0.0.3...v0.0.4) - 2027-01-01
 
 ### Added
