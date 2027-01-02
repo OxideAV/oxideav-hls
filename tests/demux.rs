@@ -447,6 +447,19 @@ fn threaded_and_prefetched_reads_give_the_same_packets() {
     );
     assert_eq!(drain(&mut hls), want);
 
+    // Init sections, media and a separate audio rendition share the
+    // same byte budget. Both tracks must advance even with no headroom.
+    for limit in [0, 1, 1000] {
+        let options = HlsOptions::new()
+            .with_threaded(true)
+            .with_read_ahead_segments(3)
+            .with_max_read_ahead_bytes(limit);
+        let mut hls = open_with(&store, "fmp4/master.m3u8", options);
+        assert_eq!(drain(&mut hls), want);
+        hls.seek_to(0, 0).unwrap();
+        assert_eq!(drain(&mut hls), want);
+    }
+
     // On the caller's thread nothing is fetched before it is needed…
     let store = Store::with_fixtures();
     let mut hls = open_with(

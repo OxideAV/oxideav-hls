@@ -153,9 +153,12 @@ while let Some(packet) = hls.read_packet()? {
 - **Read-ahead, bounded**: by default everything happens on the calling
   thread inside the call that needs it. `prefetch()` fetches the next
   scheduled segment when the caller has time to spare;
-  `HlsOptions::threaded` moves fetching to a worker thread. Either way
-  no more than `read_ahead_segments` segments and
-  `max_read_ahead_bytes` bytes are held.
+  `HlsOptions::threaded` moves fetching to a worker thread. Each track
+  schedules up to `read_ahead_segments` extra segments. Prefetch pauses
+  once completed requests reach `max_read_ahead_bytes` across all tracks.
+  The last response can cross this threshold. Reads required for the
+  current packet can still proceed. Seeking discards queued work and
+  ignores responses still in flight.
 - **Errors** are about one thing: a segment that cannot be fetched,
   decrypted or parsed is one `HlsError`, and the next read goes on
   with the segment after it.

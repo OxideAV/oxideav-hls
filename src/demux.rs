@@ -67,7 +67,8 @@ pub struct HlsOptions {
     /// when [`threaded`](Self::threaded) is on.
     pub read_ahead_segments: usize,
     /// Stop fetching ahead while this many fetched bytes wait to be
-    /// read (default 64 MiB).
+    /// read (default 64 MiB). One response may cross the threshold.
+    /// Requests needed for the current read can always proceed.
     pub max_read_ahead_bytes: usize,
     /// Fetch on a worker thread, so segments arrive while the caller
     /// decodes. Off by default: everything happens on the calling
@@ -545,7 +546,12 @@ impl HlsDemuxer {
         options: HlsOptions,
         codecs: &dyn CodecResolver,
     ) -> Res<Self> {
-        let mut loader = Loader::new(Box::new(fetch), options.clock.clone(), options.threaded);
+        let mut loader = Loader::new(
+            Box::new(fetch),
+            options.clock.clone(),
+            options.threaded,
+            options.max_read_ahead_bytes,
+        );
         let (text, located) = loader
             .fetch_now(uri, None)
             .map_err(|error| HlsError::Fetch {
@@ -593,7 +599,12 @@ impl HlsDemuxer {
         options: HlsOptions,
         codecs: &dyn CodecResolver,
     ) -> Res<Self> {
-        let loader = Loader::new(fetch, options.clock.clone(), options.threaded);
+        let loader = Loader::new(
+            fetch,
+            options.clock.clone(),
+            options.threaded,
+            options.max_read_ahead_bytes,
+        );
         Self::build(text, uri, base, loader, options, codecs)
     }
 
